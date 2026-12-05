@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 1993-2023, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 1993-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,13 +14,20 @@
  * limitations under the License.
  */
 #pragma once
+#include "tensorrt_llm/common/config.h"
 #include <cstddef>
 #include <cstdint>
 
-namespace tensorrt_llm::common
+// Workspace for cuBLAS GEMM: 32 MiB.
+#define CUBLAS_WORKSPACE_SIZE 33554432
+
+TRTLLM_NAMESPACE_BEGIN
+
+namespace common
 {
 
-std::uintptr_t constexpr kCudaMemAlign = 128;
+// CuBLAS >= 12.9.1 requires 256-byte alignment.
+std::uintptr_t constexpr kCudaMemAlign = 256;
 
 inline int8_t* alignPtr(int8_t* ptr, uintptr_t to)
 {
@@ -84,4 +91,6 @@ inline size_t calculateTotalWorkspaceSize(
     return total;
 }
 
-}; // namespace tensorrt_llm::common
+} // namespace common
+
+TRTLLM_NAMESPACE_END

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -64,10 +65,31 @@ using LogitsPostProcessorMap = std::unordered_map<std::string, LogitsPostProcess
 using LogitsPostProcessorBatched = std::function<void(std::vector<IdType> const&, std::vector<Tensor>&,
     std::vector<std::reference_wrapper<BeamTokens const>> const&, StreamPtr const&,
     std::vector<std::optional<IdType>> const&)>;
-using MedusaChoices = std::vector<std::vector<SizeType32>>;
-using EagleChoices = std::vector<std::vector<SizeType32>>;
 using PriorityType = float;
 using BufferView = std::basic_string_view<uint8_t>;
+
+//! MmKey is used in KVCacheBlock when multimodal data presents in a block.
+//! Hash is a 32-byte array; startOffset is the per-block token offset; uuid is optional.
+struct MmKey
+{
+    std::array<uint8_t, 32> hash;
+    SizeType32 startOffset{};
+    std::optional<std::string> uuid{std::nullopt};
+
+    MmKey() = default;
+
+    MmKey(std::array<uint8_t, 32> hash, SizeType32 startOffset, std::optional<std::string> uuid = std::nullopt)
+        : hash(std::move(hash))
+        , startOffset(startOffset)
+        , uuid(std::move(uuid))
+    {
+    }
+
+    bool operator==(MmKey const& other) const noexcept
+    {
+        return hash == other.hash && startOffset == other.startOffset && uuid == other.uuid;
+    }
+};
 
 enum class DataType
 {
@@ -178,19 +200,6 @@ enum class ModelType
     kENCODER_DECODER = 2,
 };
 
-/// @brief The batching type
-enum class BatchingType
-{
-    /// @brief STATIC refers to the traditional batching scheme with a batch of requests running in lockstep until the
-    /// full generation for all of them is complete. Requests in a batch are all padded up to the maximum input and
-    /// output sequence length of any member of the batch.
-    kSTATIC = 0,
-
-    /// @brief INFLIGHT refers to a scheme where newly arrived requests are dynamically incorporated into the batch
-    /// under execution, and requests are returned as soon as the end condition is met without any padding.
-    kINFLIGHT = 1,
-};
-
 /// @brief The policy used to select the subset of available requests in each iteration of the executor generation loop
 enum class CapacitySchedulerPolicy
 {
@@ -218,6 +227,9 @@ enum class ContextChunkingPolicy
     /// @brief Iterate through each context request in sequence and attempt to increase its chunk
     /// count until the constraint is exceeded.
     kEQUAL_PROGRESS = 1,
+
+    /// @brief Force every context request to have a chunk size of `unit_size` or 0 unless it's the last chunk.
+    kFORCE_CHUNK = 2,
 };
 
 std::ostream& operator<<(std::ostream& os, ContextChunkingPolicy policy);
@@ -259,6 +271,17 @@ struct KvCacheStats
     SizeType32 missedBlocks;
     /// @brief Measuring the KV Cache reuse rate. cacheHitRate = reusedBlocks / (reusedBlocks + missedBlocks).
     float cacheHitRate;
+    /// @brief Host bytes held by the KV cache manager's live page slabs.
+    size_t hostSlabBytes{0};
+    // The page-table counters below cover the iterations since the previous record.
+    /// @brief Sparse-attention page-table conversions skipped because no page moved since the last one.
+    SizeType32 numPageTableReuses{0};
+    /// @brief Page-table conversions that rebuilt only the rows whose pages moved.
+    SizeType32 numPageTableRowUpdates{0};
+    /// @brief Page-table conversions that rebuilt every row.
+    SizeType32 numPageTableFullBuilds{0};
+    /// @brief Host time in full page-table rebuilds, including their host synchronization, in milliseconds.
+    double pageTableFullBuildMs{0.0};
 };
 
 /// @brief Struct that holds the stats of static batching models for a single iteration
@@ -293,6 +316,59 @@ struct InflightBatchingStats
     SizeType32 microBatchId;
     /// @brief Average number of tokens decoded per request per iteration
     float avgNumDecodedTokensPerIter;
+    /// @brief Context tokens for scheduled context requests that are read from
+    /// KV cache rather than computed this iteration. Covers prefix-cache hits
+    /// and previously-chunked tokens for chunked-prefill continuations.
+    /// Complements @ref numCtxTokens (tokens computed this iteration).
+    SizeType32 numCtxKvTokens;
+    /// @brief Total KV context length (prompt + generated-so-far) summed
+    /// across scheduled generation (decode) requests.
+    SizeType32 numGenKvTokens;
+    /// @brief Number of context (prefill) requests waiting in the executor
+    /// request queue — submitted but not yet scheduled. Excludes non-normal
+    /// control items (shutdown/cancel) and requests without a payload.
+    SizeType32 numQueuedContextRequests;
+    /// @brief Sum of prompt-token counts across queued context requests (the
+    /// requests counted in @ref numQueuedContextRequests).
+    SizeType32 numQueuedCtxTokens;
+    /// @brief Number of generation-only requests waiting in the executor
+    /// request queue. On a disaggregated-decode engine these are requests
+    /// that have completed prefill elsewhere and are awaiting KV-cache
+    /// transfer before they can start decoding. Always 0 on a
+    /// non-disaggregated or disaggregated-prefill engine.
+    SizeType32 numQueuedGenRequests;
+    /// @brief Sum of prompt-token counts across queued generation-only
+    /// requests (the requests counted in @ref numQueuedGenRequests). Acts
+    /// as the KV-budget these requests will need once their KV transfer
+    /// completes.
+    SizeType32 numQueuedGenKvTokens;
+    /// @brief Total KV context length summed across paused (preempted-decode)
+    /// requests. Complements @ref numPausedRequests (count).
+    SizeType32 numPausedKvTokens;
+    // The counters below cover the iterations since the previous record.
+    /// @brief Context chunks whose KV growth was given back because the iteration's forward pass was
+    /// skipped (with attention DP, when another rank had nothing to run).
+    SizeType32 numSkippedForwardCtxChunks{0};
+    /// @brief Context chunks dropped from a scheduled batch (attention-DP balance, batch waiting, the
+    /// KV-length cap), their KV growth given back.
+    SizeType32 numDroppedCtxChunks{0};
+    /// @brief Context tokens of the chunks counted by @ref numSkippedForwardCtxChunks and
+    /// @ref numDroppedCtxChunks.
+    SizeType32 numRevertedCtxTokens{0};
+    /// @brief Most disaggregated generation receives waiting at once to be posted after the forward
+    /// pass in flight.
+    SizeType32 numDeferredGenReceives{0};
+    /// @brief Host time blocked on KV admission work before posting disaggregated generation receives,
+    /// in milliseconds.
+    double genReceiveReadyWaitMs{0.0};
+    /// @brief Generation-init requests left for a later pass by max_gen_init_admissions_per_pass.
+    SizeType32 numGenInitCapHolds{0};
+    /// @brief Generation-init requests left for a later pass because its KV-transfer budget was used.
+    SizeType32 numGenInitTransferBudgetHolds{0};
+    /// @brief Scheduling passes in which context decoder-tail batching held final windows.
+    SizeType32 numCtxDecoderHoldPasses{0};
+    /// @brief Context requests whose final window decoder-tail batching held for a pass.
+    SizeType32 numCtxDecoderHeldRequests{0};
 };
 
 /// @brief Struct that holds speculative decoding stats
@@ -450,7 +526,9 @@ struct RequestPerfMetrics
         /// @brief End time of the KV cache transfer for disaggregated serving
         TimePoint kvCacheTransferEnd;
         /// @brief KV Cache size transfer for disaggregated serving
-        mutable size_t kvCacheSize = 0;
+        size_t kvCacheSize = 0;
+        std::optional<size_t> kvCacheTransferLocalSize;
+        std::optional<double> kvCacheTransferLocalDuration;
     };
 
     struct KvCacheMetrics

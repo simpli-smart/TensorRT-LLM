@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2023, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "tensorrt_llm/common/config.h"
 #include <cuda_runtime_api.h>
 
 #include <cooperative_groups/memcpy_async.h>
@@ -36,8 +37,8 @@
 #include "chunkstate.h"
 #include "statepassing.h"
 
-namespace tensorrt_llm
-{
+TRTLLM_NAMESPACE_BEGIN
+
 namespace kernels
 {
 
@@ -385,6 +386,9 @@ void invokeChunkScan(SSMParamsBase& params, cudaStream_t stream, tensorrt_llm::c
     ChunkScanKernelFunc chunk_scan = getChunkScanKernel(B, L, H, P, G, N, Q, numTokens, hopper, driver, &bds[4],
         &tds[4], &shms[4], &useTmas[4], &descs_host[4], tp, wt);
 
+    TLLM_CHECK_WITH_INFO(chunk_cumsum && chunk_state && state_passing && bmm_chunk && chunk_scan,
+        "No Mamba2 chunk-scan kernel for H=%d P=%d G=%d N=%d Q=%d", H, P, G, N, Q);
+
     void* mxY = params.out_ptr;
     void* mxOs = params.Os_ptr;
     void* mxFs = params.x_ptr;
@@ -628,4 +632,5 @@ INSTANTIATE_SELECTIVE_SCAN_UPDATE_DATA_TYPE(__nv_bfloat16, float);
 #undef INSTANTIATE_SELECTIVE_SCAN_UPDATE_DATA_TYPE
 
 } // namespace kernels
-} // namespace tensorrt_llm
+
+TRTLLM_NAMESPACE_END

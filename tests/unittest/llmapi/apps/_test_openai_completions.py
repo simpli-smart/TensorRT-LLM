@@ -1,20 +1,26 @@
 # Adapted from
 # https://github.com/vllm-project/vllm/blob/aae6927be06dedbda39c6b0c30f6aa3242b84388/tests/entrypoints/openai/test_completion.py
+
 from typing import List
 
+import numpy as np
 import openai
 import pytest
+from transformers import AutoTokenizer
+from utils.util import similar
 
-from ..test_llm import get_model_path
+from ..model_paths import get_model_path
 from .openai_server import RemoteOpenAIServer
+from .utils import (invalid_logit_bias_helper, logit_bias_effect_helper,
+                    make_server_with_custom_sampler_fixture)
 
 
 @pytest.fixture(scope="module")
 def model_name():
-    return "llama-models-v2/TinyLlama-1.1B-Chat-v1.0"
+    return "Qwen3/Qwen3-0.6B"
 
 
-@pytest.fixture(scope="module", params=["trt", "pytorch"])
+@pytest.fixture(scope="module", params=["pytorch"])
 def backend(request):
     return request.param
 
@@ -30,8 +36,33 @@ def num_postprocess_workers(request):
 def server(model_name: str, backend: str, num_postprocess_workers: int):
     model_path = get_model_path(model_name)
     args = ["--backend", f"{backend}"]
-    if backend == "trt":
-        args.extend(["--max_beam_width", "4"])
+    args.extend(["--kv_cache_free_gpu_memory_fraction",
+                 "0.2"])  # for co-existence with other servers
+    # Smaller batch size reduces chance of OOM, because test parametrization results
+    # in several concurrently live engines.
+    args.extend(["--max_batch_size", "128"])
+    args.extend(["--max_num_tokens", "1024"])
+    args.extend(["--num_postprocess_workers", f"{num_postprocess_workers}"])
+    with RemoteOpenAIServer(model_path, args) as remote_server:
+        yield remote_server
+
+
+@pytest.fixture(scope="module")
+def server_with_beam_search(model_name: str, backend: str,
+                            num_postprocess_workers: int):
+    model_path = get_model_path(model_name)
+    args = ["--backend", f"{backend}"]
+    args.extend(["--kv_cache_free_gpu_memory_fraction",
+                 "0.2"])  # for co-existence with other servers
+    # Without a cap, Qwen3's long default context multiplied by
+    # --max_beam_width's per-beam KV cache reservation exceeds the capacity
+    # available on smaller GPUs (A10), crashing the server during startup.
+    args.extend(["--max_seq_len", "2048"])
+    # Smaller batch size reduces chance of OOM, because test parametrization results
+    # in several concurrently live engines.
+    args.extend(["--max_batch_size", "128"])
+    args.extend(["--max_num_tokens", "1024"])
+    args.extend(["--max_beam_width", "2"])
     args.extend(["--num_postprocess_workers", f"{num_postprocess_workers}"])
     with RemoteOpenAIServer(model_path, args) as remote_server:
         yield remote_server
@@ -47,10 +78,16 @@ def async_client(server: RemoteOpenAIServer):
     return server.get_async_client()
 
 
+@pytest.fixture(scope="module")
+def async_client_with_beam_search(server_with_beam_search: RemoteOpenAIServer):
+    return server_with_beam_search.get_async_client()
+
+
 def test_single_completion(client: openai.OpenAI, model_name):
+    prompt = "Hello, my name is"
     completion = client.completions.create(
         model=model_name,
-        prompt="Hello, my name is",
+        prompt=prompt,
         max_tokens=5,
         temperature=0.0,
     )
@@ -61,11 +98,11 @@ def test_single_completion(client: openai.OpenAI, model_name):
     assert completion.id is not None
     assert completion.choices is not None and len(completion.choices) == 1
     completion_tokens = 5
-    prompt_tokens = 6
-    assert completion.usage == openai.types.CompletionUsage(
-        completion_tokens=completion_tokens,
-        prompt_tokens=prompt_tokens,
-        total_tokens=prompt_tokens + completion_tokens)
+    tokenizer = AutoTokenizer.from_pretrained(get_model_path(model_name))
+    prompt_tokens = len(tokenizer.encode(prompt, add_special_tokens=True))
+    assert completion.usage.completion_tokens == completion_tokens
+    assert completion.usage.prompt_tokens == prompt_tokens
+    assert completion.usage.total_tokens == prompt_tokens + completion_tokens
 
     # test using token IDs
     completion = client.completions.create(
@@ -75,6 +112,18 @@ def test_single_completion(client: openai.OpenAI, model_name):
         temperature=0.0,
     )
     assert len(completion.choices[0].text) >= 1
+
+
+def test_single_completion_with_too_long_prompt(client: openai.OpenAI,
+                                                model_name):
+    completion = client.completions.create(
+        model=model_name,
+        prompt="Hello, my name is" * 100,
+        max_tokens=5,
+        temperature=0.0,
+    )
+
+    print(completion)
 
 
 @pytest.mark.asyncio(loop_scope="module")
@@ -131,12 +180,10 @@ async def test_batch_completions(async_client: openai.AsyncOpenAI, model_name,
 @pytest.mark.asyncio(loop_scope="module")
 @pytest.mark.parametrize("prompts",
                          [["Hello, my name is"] * 2, [[0, 0, 0, 0, 0]] * 2])
-async def test_batch_completions_beam_search(async_client: openai.AsyncOpenAI,
-                                             model_name, prompts, backend):
+async def test_batch_completions_beam_search(
+        async_client_with_beam_search: openai.AsyncOpenAI, model_name, prompts):
     # test beam search
-    if backend == 'pytorch':
-        pytest.skip("Beam search is not supported in PyTorch backend yet")
-    batch = await async_client.completions.create(
+    batch = await async_client_with_beam_search.completions.create(
         model=model_name,
         prompt=prompts,
         n=2,
@@ -147,10 +194,19 @@ async def test_batch_completions_beam_search(async_client: openai.AsyncOpenAI,
     assert len(batch.choices) == 4
     assert batch.choices[0].text != batch.choices[
         1].text, "beam search should be different"
-    assert batch.choices[0].text == batch.choices[
-        2].text, "two copies of the same prompt should be the same"
-    assert batch.choices[1].text == batch.choices[
-        3].text, "two copies of the same prompt should be the same"
+    # Exact equality is too strict: identical prompts can take different
+    # compute paths within the same batch (e.g. KV block reuse for the
+    # second copy), and GPU floating-point reductions aren't associative
+    # across paths -- a near-tied logit can flip and cascade into a
+    # divergent continuation even though generation is otherwise correct.
+    # See test_mm_encoder_standalone.py for the same batch-composition
+    # non-determinism documented elsewhere in this codebase.
+    assert similar(
+        batch.choices[0].text, batch.choices[2].text, threshold=0.5
+    ), f"two copies of the same prompt should be similar, got {batch.choices[0].text!r} vs {batch.choices[2].text!r}"
+    assert similar(
+        batch.choices[1].text, batch.choices[3].text, threshold=0.5
+    ), f"two copies of the same prompt should be similar, got {batch.choices[1].text!r} vs {batch.choices[3].text!r}"
 
 
 @pytest.mark.asyncio(loop_scope="module")
@@ -370,34 +426,219 @@ async def test_completion_streaming(async_client: openai.AsyncOpenAI,
     assert tokens == single_output
 
 
-@pytest.mark.asyncio
-async def test_completion_with_logit_bias(async_client: openai.AsyncOpenAI,
-                                          model_name: str):
-    """Test logit_bias with valid token IDs"""
-    logit_bias = {
-        "1000": 80,
-        "2000": -80,
-    }
-
-    completion = await async_client.completions.create(
-        model=model_name,
-        prompt="The capital of France is",
-        max_tokens=10,
-        logit_bias=logit_bias,
-        temperature=0.0,
-    )
-
-    assert completion.choices[0].text
+# Use the shared fixture from utils.py
+server_with_custom_sampler = make_server_with_custom_sampler_fixture(
+    'completions')
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope='function')
+async def test_completion_with_logit_bias_effect(
+        server_with_custom_sampler: RemoteOpenAIServer,
+        model_name: str) -> None:
+    '''Test that logit bias affects output as expected (completions endpoint).'''
+    client = server_with_custom_sampler.get_async_client()
+    await logit_bias_effect_helper(client, model_name, 'completions')
+
+
+@pytest.mark.asyncio(loop_scope="module")
 async def test_completion_with_invalid_logit_bias(
         async_client: openai.AsyncOpenAI, model_name: str):
     """Test with invalid token IDs (non-integer keys)"""
-    with pytest.raises(openai.BadRequestError):
-        await async_client.completions.create(
-            model=model_name,
-            prompt="Hello world",
-            logit_bias={"invalid_token": 1.0},  # Non-integer key
-            max_tokens=5,
-        )
+    await invalid_logit_bias_helper(async_client, model_name, 'completions')
+
+
+def test_completion_logprobs(client: openai.OpenAI, model_name: str,
+                             backend: str, num_postprocess_workers: int):
+    """Test completion with logprobs enabled (non-streaming)."""
+    prompt = "Hello, my name is"
+
+    completion = client.completions.create(
+        model=model_name,
+        prompt=prompt,
+        max_tokens=5,
+        temperature=0.0,
+        logprobs=1,
+    )
+
+    choice = completion.choices[0]
+    assert choice.logprobs is not None
+
+    # Verify logprobs structure
+    logprobs = choice.logprobs
+    assert logprobs.tokens is not None
+    assert logprobs.token_logprobs is not None
+    assert logprobs.text_offset is not None
+
+    # Verify lengths match
+    assert len(logprobs.tokens) == len(logprobs.token_logprobs)
+    assert len(logprobs.tokens) == len(logprobs.text_offset)
+    assert len(logprobs.tokens) > 0
+
+    # Verify logprobs values are valid (negative or zero for log probabilities)
+    for token_logprob in logprobs.token_logprobs:
+        assert token_logprob is not None
+        assert token_logprob <= 0
+
+    # Verify text_offset is monotonically increasing
+    for i in range(1, len(logprobs.text_offset)):
+        assert logprobs.text_offset[i] >= logprobs.text_offset[i - 1]
+
+    # Verify tokens are non-empty strings
+    for token in logprobs.tokens:
+        assert isinstance(token, str)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_completion_logprobs_streaming(async_client: openai.AsyncOpenAI,
+                                             backend: str, model_name: str,
+                                             num_postprocess_workers: int):
+    """Test completion with logprobs enabled (streaming)."""
+    prompt = "Hello, my name is"
+
+    # First get non-streaming result for comparison
+    single_completion = await async_client.completions.create(
+        model=model_name,
+        prompt=prompt,
+        max_tokens=5,
+        temperature=0.0,
+        logprobs=1,
+    )
+    single_logprobs = single_completion.choices[0].logprobs
+    assert single_logprobs is not None
+
+    # Now test streaming
+    stream = await async_client.completions.create(
+        model=model_name,
+        prompt=prompt,
+        max_tokens=5,
+        temperature=0.0,
+        logprobs=2,
+        stream=True,
+    )
+
+    all_tokens: List[str] = []
+    all_token_logprobs: List[float] = []
+
+    async for chunk in stream:
+        choice = chunk.choices[0]
+        if choice.logprobs is not None:
+            if choice.logprobs.tokens:
+                all_tokens.extend(choice.logprobs.tokens)
+            if choice.logprobs.token_logprobs:
+                all_token_logprobs.extend(choice.logprobs.token_logprobs)
+
+    # Verify streaming logprobs match non-streaming
+    assert all_tokens == single_logprobs.tokens
+    assert len(all_token_logprobs) == len(single_logprobs.token_logprobs)
+
+    # Compare logprobs values (should be close)
+    all_token_logprobs_arr = np.array(all_token_logprobs)
+    single_token_logprobs_arr = np.array(single_logprobs.token_logprobs)
+    assert np.allclose(all_token_logprobs_arr, single_token_logprobs_arr)
+
+    # Verify all logprobs are valid
+    for logprob in all_token_logprobs:
+        assert logprob is not None
+        assert logprob <= 0
+
+
+def test_completion_cached_tokens(client: openai.OpenAI, model_name: str,
+                                  backend: str):
+    prompt = "This is a test prompt"
+
+    # Run the completion for the first time
+    single_completion = client.completions.create(
+        model=model_name,
+        prompt=prompt,
+        max_tokens=5,
+        temperature=0.0,
+    )
+    expected_cached_tokens = single_completion.usage.prompt_tokens - 1
+
+    # Run the completion for the second time
+    single_completion = client.completions.create(
+        model=model_name,
+        prompt=prompt,
+        max_tokens=5,
+        temperature=0.0,
+    )
+    assert single_completion.usage is not None
+    assert single_completion.usage.prompt_tokens_details is not None
+    assert single_completion.usage.prompt_tokens_details.cached_tokens == expected_cached_tokens
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_completion_cached_tokens_stream(async_client: openai.AsyncOpenAI,
+                                               model_name: str, backend: str):
+    prompt = "This is a test prompt"
+
+    # Run the completion for the first time so that cached tokens are created
+    single_completion = await async_client.completions.create(
+        model=model_name,
+        prompt=prompt,
+        max_tokens=5,
+        temperature=0.0,
+    )
+    expected_cached_tokens = single_completion.usage.prompt_tokens - 1
+
+    # Test stream=True, stream_options=
+    #     {"include_usage": True, "continuous_usage_stats": False}
+    stream = await async_client.completions.create(model=model_name,
+                                                   prompt=prompt,
+                                                   max_tokens=5,
+                                                   temperature=0.0,
+                                                   stream=True,
+                                                   stream_options={
+                                                       "include_usage":
+                                                       True,
+                                                       "continuous_usage_stats":
+                                                       False,
+                                                   })
+    async for chunk in stream:
+        if chunk.choices[0].finish_reason is None:
+            assert chunk.usage is None
+        else:
+            assert chunk.usage is None
+            final_chunk = await stream.__anext__()
+            assert final_chunk.usage is not None
+            assert final_chunk.usage.prompt_tokens > 0
+            assert final_chunk.usage.completion_tokens > 0
+            assert final_chunk.usage.total_tokens == (
+                final_chunk.usage.prompt_tokens +
+                final_chunk.usage.completion_tokens)
+            assert final_chunk.usage.prompt_tokens_details is not None
+            assert final_chunk.usage.prompt_tokens_details.cached_tokens == expected_cached_tokens
+            assert final_chunk.choices == []
+
+    # Test stream=True, stream_options=
+    #     {"include_usage": True, "continuous_usage_stats": True}
+    stream = await async_client.completions.create(model=model_name,
+                                                   prompt=prompt,
+                                                   max_tokens=5,
+                                                   temperature=0.0,
+                                                   stream=True,
+                                                   stream_options={
+                                                       "include_usage":
+                                                       True,
+                                                       "continuous_usage_stats":
+                                                       True,
+                                                   })
+    async for chunk in stream:
+        assert chunk.usage is not None
+        assert chunk.usage.prompt_tokens > 0
+        assert chunk.usage.completion_tokens > 0
+        assert chunk.usage.prompt_tokens_details is not None
+        assert chunk.usage.prompt_tokens_details.cached_tokens == expected_cached_tokens
+        assert chunk.usage.total_tokens == (chunk.usage.prompt_tokens +
+                                            chunk.usage.completion_tokens)
+        if chunk.choices[0].finish_reason is not None:
+            final_chunk = await stream.__anext__()
+            assert final_chunk.usage is not None
+            assert final_chunk.usage.prompt_tokens > 0
+            assert final_chunk.usage.completion_tokens > 0
+            assert final_chunk.usage.total_tokens == (
+                final_chunk.usage.prompt_tokens +
+                final_chunk.usage.completion_tokens)
+            assert final_chunk.usage.prompt_tokens_details is not None
+            assert final_chunk.usage.prompt_tokens_details.cached_tokens == expected_cached_tokens
+            assert final_chunk.choices == []

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -24,7 +24,12 @@ import sys
 
 import psutil
 import pynvml
-from cuda import cuda
+
+try:
+    from cuda.bindings import driver as cuda
+    from cuda.bindings import nvrtc
+except ImportError:
+    from cuda import cuda, nvrtc
 
 # Logger
 logger = logging.getLogger(__name__)
@@ -104,14 +109,41 @@ def is_power():
     return platform.processor() == "ppc64le"
 
 
-def get_linux_distribution():
+# TODO(#17993): cherry-picked from PR #17993 to unblock this PR's CI (distro->'na'
+# empty-render bug). Drop this and take main's version when resolving the rebase
+# conflict after #17993 lands.
+def get_linux_distribution() -> tuple[str, str, str]:
+    """Return Linux distribution ID, version, and codename.
+
+    Returns:
+        A tuple containing the distribution ID, version, and codename.
+        Returns ``("na", "na", "na")`` when metadata is unavailable.
+    """
     try:
         import distro
         return (distro.id(), distro.version(), distro.codename())
-    except:
-        logger.warning(
-            "Unable to use distro module, defaulting operating system to ('na', 'na', 'na')"
-        )
+    except ImportError:
+        # distro is not a direct test dependency historically; it used to arrive
+        # transitively (e.g. via openai<3.3.1) and silently disappeared when that
+        # dependency was dropped. Fall back to the stdlib rather than to 'na'.
+        distro_reason = "distro module not installed"
+    except Exception as e:
+        # Best-effort probe: distro imported but id()/version()/codename() raised.
+        # Any failure here should degrade to os-release, not crash the render, so
+        # the broad catch is deliberate; the reason is preserved for the log below.
+        distro_reason = f"distro probe raised {type(e).__name__}: {e}"
+        logger.warning(f"{distro_reason}; falling back to os-release")
+    try:
+        # Python 3.10+; reads /etc/os-release, same source distro uses.
+        os_release = platform.freedesktop_os_release()
+        return (os_release.get("ID", "na"), os_release.get("VERSION_ID", "na"),
+                os_release.get("VERSION_CODENAME", "na"))
+    except OSError:
+        logger.error(
+            f"Cannot determine the Linux distribution ({distro_reason}; "
+            "os-release metadata unavailable); reporting ('na', 'na', 'na'). "
+            "Test-db conditions matching linux_distribution_name (e.g. ubuntu*) "
+            "will select ZERO tests and the rendered test list will be empty.")
         return ("na", "na", "na")
 
 
@@ -168,6 +200,7 @@ def construct_gpu_properties(mako_opts, device_index=0):
             # Use chip name to get the GPU name
             pci_info = pynvml.nvmlDeviceGetPciInfo(handle)
             if pci_info is None:
+                pci_device_id = None
                 logger.warning(
                     "Failed to get PCI information. PCI parameters and chip name won't be reported"
                 )
@@ -176,18 +209,24 @@ def construct_gpu_properties(mako_opts, device_index=0):
             if pci_device_id is not None and chip_name_mapping:
                 entity = str(pci_device_id).lower()
                 if entity in chip_name_mapping:
-                    chip = str(chip_name_mapping[entity]).lower()
+                    chip = str(chip_name_mapping[entity])
+                    full_name = "{} BRING-UP BOARD".format(chip.upper())
                 else:
                     err_msg = r"Could not find a chip name associated with this device id - {}. Chip name won't be reported".format(
                         entity)
                     logger.warning(err_msg)
-            full_name = "{} Bring-up Board".format(chip.upper())
 
         gpu_name = full_name.replace("NVIDIA", "").strip().upper()
         assert gpu_name != "", "device_product_name is empty after removing substring 'NVIDIA' and leading/trailing whitespaces."
 
         compute_capability = get_compute_capability(device_index)
-        gpu_memory = pynvml.nvmlDeviceGetMemoryInfo(handle).total / (1024**2)
+        try:
+            gpu_memory = pynvml.nvmlDeviceGetMemoryInfo(handle).total / (1024**
+                                                                         2)
+        except pynvml.NVMLError_NotSupported as e:
+            logger.warning("Unable to get GPU memory info: {}".format(e))
+            # Fallback to 8 GiB, expressed in MiB to match the nvml path above.
+            gpu_memory = 8 * 1024
         # Gather GPU information
         mako_opt_dict["gpu"] = gpu_name
         mako_opt_dict["gpu_memory"] = gpu_memory

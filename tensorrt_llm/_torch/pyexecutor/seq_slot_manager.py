@@ -1,3 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from tensorrt_llm.logger import logger
+
 from .llm_request import LlmRequest
 from .resource_manager import BaseResourceManager, SlotManager
 from .scheduler import ScheduledRequests
@@ -16,6 +21,11 @@ class SeqSlotManager(BaseResourceManager):
 
     def prepare_resources(self, scheduled_batch: ScheduledRequests) -> None:
         for llm_req in scheduled_batch.all_requests():
+            if llm_req.is_disagg_generation_init_state:
+                logger.info(
+                    "Skip assigning sequence slot for DISAGG_GENERATION_INIT "
+                    f"request {llm_req.request_id}.")
+                continue
             if llm_req.seq_slot is None or llm_req.is_disagg_generation_transmission_complete:
                 llm_req.seq_slot = self.slot_manager.add_slot(
                     llm_req.request_id)
@@ -25,3 +35,7 @@ class SeqSlotManager(BaseResourceManager):
 
     def free_resources(self, request: LlmRequest) -> None:
         self.slot_manager.remove_slot(request.request_id)
+
+    def shutdown(self) -> None:
+        """Return all slots after execution and graph users have stopped."""
+        self.slot_manager.shutdown()

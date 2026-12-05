@@ -17,6 +17,7 @@
 #ifndef CUDA_DRIVER_WRAPPER_H
 #define CUDA_DRIVER_WRAPPER_H
 
+#include "tensorrt_llm/common/config.h"
 #include "tensorrt_llm/common/stringUtils.h"
 #include "tensorrt_llm/common/tllmException.h"
 
@@ -25,7 +26,9 @@
 #include <cstdio>
 #include <memory>
 
-namespace tensorrt_llm::common
+TRTLLM_NAMESPACE_BEGIN
+
+namespace common
 {
 
 class CUDADriverWrapper
@@ -155,8 +158,19 @@ void checkDriver(
     }
 }
 
-} // namespace tensorrt_llm::common
+template <typename T>
+void checkDriverExitSafe(T result, char const* const func, char const* const file, int const line)
+{
+    if (result != CUDA_SUCCESS && result != CUDA_ERROR_DEINITIALIZED)
+    {
+        throw TllmException(
+            file, line, fmtstr("[TensorRT-LLM][ERROR] CUDA driver error in %s: %d.", func, result).c_str());
+    }
+}
 
+} // namespace common
+
+TRTLLM_NAMESPACE_END
 /*
  * Macros compliant with TensorRT coding conventions
  */
@@ -165,6 +179,13 @@ void checkDriver(
     {                                                                                                                  \
         tensorrt_llm::common::checkDriver(                                                                             \
             (stat), *tensorrt_llm::common::CUDADriverWrapper::getInstance(), #stat, __FILE__, __LINE__);               \
+    } while (0)
+
+// Avoid using CUDADriverWrapper when freeing resource, during which the global instance may already be freed.
+#define TLLM_CU_CHECK_FREE_RESOURCE(stat)                                                                              \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        tensorrt_llm::common::checkDriverExitSafe((stat), #stat, __FILE__, __LINE__);                                  \
     } while (0)
 
 #endif // CUDA_DRIVER_WRAPPER_H

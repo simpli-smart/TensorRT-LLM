@@ -16,11 +16,14 @@
 
 #pragma once
 
+#include "tensorrt_llm/common/config.h"
 #include "tensorrt_llm/kernels/llama4MinLatencyKernels/llama4Utils.cuh"
 
 #include <stdexcept>
 
-namespace tensorrt_llm::kernels::llama4_min_latency::llama4_fp8_fp8_gemm_swiglu
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::llama4_min_latency::llama4_fp8_fp8_gemm_swiglu
 {
 
 // Grid size is num_tokens / TILE_TOKEN * hidden_out / TILE_OUT.
@@ -95,7 +98,7 @@ __launch_bounds__(BLOCK_SIZE) __global__ void llama4_fp8_fp8_gemm_swiglu_per_blo
 #endif
 
 #if ENABLE_ACQBULK
-    asm volatile("griddepcontrol.wait;" ::: "memory");
+    cudaGridDependencySynchronize();
 #endif
 
     // Processing 8 elements each
@@ -140,9 +143,9 @@ __launch_bounds__(BLOCK_SIZE) __global__ void llama4_fp8_fp8_gemm_swiglu_per_blo
 #pragma unroll
                 for (int i = 0; i < VEC_SIZE / 4; i++)
                 {
-                    float4 a_val = float4(a_vec_current.data[i]);
-                    float4 b_val_gate = float4(b_vec_current_gate.data[i]);
-                    float4 b_val_linear = float4(b_vec_current_linear.data[i]);
+                    float4 a_val = fp8x4_to_float4(a_vec_current.data[i]);
+                    float4 b_val_gate = fp8x4_to_float4(b_vec_current_gate.data[i]);
+                    float4 b_val_linear = fp8x4_to_float4(b_vec_current_linear.data[i]);
 
                     thread_sum_gate[tile_token_idx][tile_out_idx] = ffma2(make_float2(a_val.x, a_val.y),
                         make_float2(b_val_gate.x, b_val_gate.y), thread_sum_gate[tile_token_idx][tile_out_idx]);
@@ -198,9 +201,9 @@ __launch_bounds__(BLOCK_SIZE) __global__ void llama4_fp8_fp8_gemm_swiglu_per_blo
 #pragma unroll
                     for (int i = 0; i < VEC_SIZE / 4; i++)
                     {
-                        float4 a_val = float4(a_vec_current.data[i]);
-                        float4 b_val_gate = float4(b_vec_current_gate.data[i]);
-                        float4 b_val_linear = float4(b_vec_current_linear.data[i]);
+                        float4 a_val = fp8x4_to_float4(a_vec_current.data[i]);
+                        float4 b_val_gate = fp8x4_to_float4(b_vec_current_gate.data[i]);
+                        float4 b_val_linear = fp8x4_to_float4(b_vec_current_linear.data[i]);
 
                         thread_sum_gate[tile_token_idx][tile_out_idx] = ffma2(make_float2(a_val.x, a_val.y),
                             make_float2(b_val_gate.x, b_val_gate.y), thread_sum_gate[tile_token_idx][tile_out_idx]);
@@ -273,7 +276,7 @@ __launch_bounds__(BLOCK_SIZE) __global__ void llama4_fp8_fp8_gemm_swiglu_per_blo
     }
 
 #if ENABLE_PREEXIT
-    asm volatile("griddepcontrol.launch_dependents;");
+    cudaTriggerProgrammaticLaunchCompletion();
 #endif
 #endif
 }
@@ -337,4 +340,6 @@ __launch_bounds__(BLOCK_SIZE) __global__ void llama4_fp8_fp8_gemm_swiglu_per_blo
         DISPATCH_FC_FP8_BF16_TILE_OUT(HIDDEN_IN, tile_token, tile_out, ALIGNED);                                       \
     }
 
-} // namespace tensorrt_llm::kernels::llama4_min_latency::llama4_fp8_fp8_gemm_swiglu
+} // namespace kernels::llama4_min_latency::llama4_fp8_fp8_gemm_swiglu
+
+TRTLLM_NAMESPACE_END

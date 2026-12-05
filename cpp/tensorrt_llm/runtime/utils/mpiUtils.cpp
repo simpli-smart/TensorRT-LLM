@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -24,12 +24,15 @@
 #include "tensorrt_llm/runtime/common.h"
 #include "tensorrt_llm/runtime/iBuffer.h"
 
+#include <atomic>
 #include <csignal>
 #include <cstdlib>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #ifndef _WIN32
+#include <pthread.h>
 #include <unistd.h>
 #endif
 
@@ -94,8 +97,9 @@ MPI_Op getMpiOp(MpiOp op)
 namespace
 {
 
-bool mpiInitialized = false;
+std::atomic<bool> mpiInitialized{false};
 std::recursive_mutex mpiMutex;
+using SignalHandler = void (*)(int);
 
 MpiComm initLocalSession()
 {
@@ -161,6 +165,26 @@ int getNumNodes()
 #endif
 }
 
+bool isFaultToleranceModeEnabled()
+{
+    char const* val = std::getenv("TLLM_FAULT_TOLERANCE_MODE");
+    return val != nullptr && std::string_view(val) == "1";
+}
+
+void installFaultToleranceSignalHandlers()
+{
+    // Exit code mirrors the SIGKILL convention (128 + 9 = 137) so logs distinguish
+    // "rank died in WideEP FT mode" from generic crashes (typical EXIT_FAILURE = 1).
+    static constexpr int kFtRankAbortExitCode = 137;
+    for (int sig : {SIGABRT, SIGSEGV})
+    {
+        // Async-signal-safe: _exit() is in POSIX's safe set; MPI_Abort and printf are not.
+        // No logging from inside the handler; survivors log the dead-peer event.
+        SignalHandler previousHandler = std::signal(sig, [](int /*signal*/) { _exit(kFtRankAbortExitCode); });
+        TLLM_CHECK_WITH_INFO(previousHandler != SIG_ERR, "WideEP FT signal handler setup failed");
+    }
+}
+
 void initialize(MpiThreadSupport threadMode, bool forwardAbortToParent)
 {
     // double-checked locking
@@ -169,10 +193,23 @@ void initialize(MpiThreadSupport threadMode, bool forwardAbortToParent)
         return;
     }
     std::lock_guard<std::recursive_mutex> lk(mpiMutex);
-    if (mpiInitialized)
+    // Only the mutex owner can observe an in-progress initialization through re-entry.
+    static bool initializing = false;
+    if (mpiInitialized || initializing)
     {
         return;
     }
+    initializing = true;
+
+    struct ResetInitializing
+    {
+        bool& flag;
+
+        ~ResetInitializing()
+        {
+            flag = false;
+        }
+    } resetInitializing{initializing};
 #if ENABLE_MULTI_DEVICE
     int initialized = 0;
     TLLM_MPI_CHECK(MPI_Initialized(&initialized));
@@ -190,26 +227,40 @@ void initialize(MpiThreadSupport threadMode, bool forwardAbortToParent)
          * signals. Signals like SIGINT and SIGTERM should be issued to the parent and should terminate MPI workers
          * correctly.
          */
-        for (int sig : {SIGABRT, SIGSEGV})
+        if (isFaultToleranceModeEnabled())
         {
-            __sighandler_t previousHandler = nullptr;
-            if (forwardAbortToParent)
+            // WideEP FT mode (PR 1d.0): replace the MPI_Abort/SIGKILL handlers with a non-propagating
+            // _exit(137). FT mode also overrides forwardAbortToParent: killing the parent would defeat
+            // the entire purpose of letting survivors outlive a peer death.
+            installFaultToleranceSignalHandlers();
+            TLLM_LOG_INFO(
+                "WideEP fault-tolerance MPI signal handler mode enabled (TLLM_FAULT_TOLERANCE_MODE=1). "
+                "Reminder: launch mpirun with --mca orte_enable_recovery 1 for the handler to be effective; "
+                "see WideEP FT design §5.4 and audit-1a-findings.md Day 2.");
+        }
+        else
+        {
+            for (int sig : {SIGABRT, SIGSEGV})
             {
-                previousHandler = std::signal(sig,
-                    [](int signal)
-                    {
+                SignalHandler previousHandler = nullptr;
+                if (forwardAbortToParent)
+                {
+                    previousHandler = std::signal(sig,
+                        [](int signal)
+                        {
 #ifndef _WIN32
-                        pid_t parentProcessId = getppid();
-                        kill(parentProcessId, SIGKILL);
+                            pid_t parentProcessId = getppid();
+                            kill(parentProcessId, SIGKILL);
 #endif
-                        MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
-                    });
+                            MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+                        });
+                }
+                else
+                {
+                    previousHandler = std::signal(sig, [](int signal) { MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE); });
+                }
+                TLLM_CHECK_WITH_INFO(previousHandler != SIG_ERR, "Signal handler setup failed");
             }
-            else
-            {
-                previousHandler = std::signal(sig, [](int signal) { MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE); });
-            }
-            TLLM_CHECK_WITH_INFO(previousHandler != SIG_ERR, "Signal handler setup failed");
         }
 
         // ensure local MPI communicator is initialized
@@ -222,6 +273,7 @@ void initialize(MpiThreadSupport threadMode, bool forwardAbortToParent)
 
 void MpiComm::barrier() const
 {
+    couldUseMPI();
 #if ENABLE_MULTI_DEVICE
     MPICHECK(MPI_Barrier(mComm));
 #else
@@ -267,6 +319,7 @@ size_t invokeChunked(TMpiFunc func, TBase* buffer, size_t size, MPI_Datatype dty
 
 std::unique_ptr<MpiRequest> MpiComm::bcastAsync(void* buffer, size_t size, MpiType dtype, int root) const
 {
+    couldUseMPI();
     std::unique_ptr<MpiRequest> r = std::make_unique<MpiRequest>();
 #if ENABLE_MULTI_DEVICE
     invokeChunked(MPI_Ibcast, buffer, size, getMpiDtype(dtype), root, mComm, &r->mRequest);
@@ -278,11 +331,13 @@ std::unique_ptr<MpiRequest> MpiComm::bcastAsync(void* buffer, size_t size, MpiTy
 
 std::unique_ptr<MpiRequest> MpiComm::bcastAsync(runtime::IBuffer& buf, int root) const
 {
+    couldUseMPI();
     return bcastAsync(buf.data(), buf.getSizeInBytes(), MpiType::kBYTE, root);
 }
 
 void MpiComm::bcast(void* buffer, size_t size, MpiType dtype, int root) const
 {
+    couldUseMPI();
 #if ENABLE_MULTI_DEVICE
     invokeChunked(MPI_Bcast, buffer, size, getMpiDtype(dtype), root, mComm);
 #else
@@ -292,12 +347,14 @@ void MpiComm::bcast(void* buffer, size_t size, MpiType dtype, int root) const
 
 void MpiComm::bcast(runtime::IBuffer& buf, int root) const
 {
+    couldUseMPI();
     bcast(buf.data(), buf.getSizeInBytes(), MpiType::kBYTE, root);
 }
 
 std::unique_ptr<MpiRequest> MpiComm::sendAsync(
     void const* buffer, size_t size, MpiType dtype, int dest, MpiTag tag) const
 {
+    couldUseMPI();
     TLLM_LOG_DEBUG("start MPI_Isend with dest %d, tag %d, size %d", dest, static_cast<int>(tag), size);
     std::unique_ptr<MpiRequest> r = std::make_unique<MpiRequest>();
 #if ENABLE_MULTI_DEVICE
@@ -311,11 +368,13 @@ std::unique_ptr<MpiRequest> MpiComm::sendAsync(
 
 std::unique_ptr<MpiRequest> MpiComm::sendAsync(runtime::IBuffer const& buf, int dest, MpiTag tag) const
 {
+    couldUseMPI();
     return sendAsync(buf.data(), buf.getSizeInBytes(), MpiType::kBYTE, dest, tag);
 }
 
 void MpiComm::sendRawTag(void const* buffer, size_t size, MpiType dtype, int dest, int tag) const
 {
+    couldUseMPI();
     TLLM_LOG_DEBUG("start MPI_Send with dest %d, tag %d, size %d", dest, tag, size);
 #if ENABLE_MULTI_DEVICE
     invokeChunked(MPI_Send, buffer, size, getMpiDtype(dtype), dest, tag, mComm);
@@ -327,16 +386,19 @@ void MpiComm::sendRawTag(void const* buffer, size_t size, MpiType dtype, int des
 
 void MpiComm::send(void const* buffer, size_t size, MpiType dtype, int dest, MpiTag tag) const
 {
+    couldUseMPI();
     sendRawTag(buffer, size, dtype, dest, static_cast<int>(tag));
 }
 
 void MpiComm::send(runtime::IBuffer const& buf, int dest, MpiTag tag) const
 {
+    couldUseMPI();
     send(buf.data(), buf.getSizeInBytes(), MpiType::kBYTE, dest, tag);
 }
 
 MPI_Status MpiComm::recvRawTag(void* buffer, size_t size, MpiType dtype, int source, int tag) const
 {
+    couldUseMPI();
     TLLM_LOG_DEBUG("start MPI_Recv with source %d, tag %d, size %d", source, tag, size);
     MPI_Status status{};
 #if ENABLE_MULTI_DEVICE
@@ -350,11 +412,13 @@ MPI_Status MpiComm::recvRawTag(void* buffer, size_t size, MpiType dtype, int sou
 
 MPI_Status MpiComm::recv(void* buffer, size_t size, MpiType dtype, int source, MpiTag tag) const
 {
+    couldUseMPI();
     return recvRawTag(buffer, size, dtype, source, static_cast<int>(tag));
 }
 
 MPI_Status MpiComm::recv(runtime::IBuffer& buf, int source, MpiTag tag) const
 {
+    couldUseMPI();
     return recv(buf.data(), buf.getSizeInBytes(), MpiType::kBYTE, source, tag);
 }
 
@@ -382,6 +446,7 @@ MpiComm const& MpiComm::setRawSessionByFortran(int64_t fortranHandle)
 
 void MpiComm::allreduce(void const* sendbuf, void* recvbuf, int count, MpiType dtype, MpiOp op) const
 {
+    couldUseMPI();
 #if ENABLE_MULTI_DEVICE
     MPICHECK(MPI_Allreduce(sendbuf, recvbuf, count, getMpiDtype(dtype), getMpiOp(op), mComm));
 #else
@@ -391,6 +456,7 @@ void MpiComm::allreduce(void const* sendbuf, void* recvbuf, int count, MpiType d
 
 void MpiComm::allgather(void const* sendbuf, void* recvbuf, int count, MpiType dtype) const
 {
+    couldUseMPI();
 #if ENABLE_MULTI_DEVICE
     MPICHECK(MPI_Allgather(sendbuf, count, getMpiDtype(dtype), recvbuf, count, getMpiDtype(dtype), mComm));
 #else
@@ -401,6 +467,7 @@ void MpiComm::allgather(void const* sendbuf, void* recvbuf, int count, MpiType d
 void MpiComm::allgatherv(void const* sendbuf, int sendcount, MpiType sendtype, void* recvbuf,
     std::vector<int> const& recvcounts, std::vector<int> const& displs, MpiType recvtype) const
 {
+    couldUseMPI();
 #if ENABLE_MULTI_DEVICE
     MPICHECK(MPI_Allgatherv(sendbuf, sendcount, getMpiDtype(sendtype), recvbuf, recvcounts.data(), displs.data(),
         getMpiDtype(recvtype), mComm));
@@ -450,6 +517,7 @@ bool MpiComm::iprobe(int source, MpiTag tag, MPI_Status* status) const
 
 void MpiComm::recvPoll(int source, MpiTag tag, int periodMs) const
 {
+    couldUseMPI();
     MPI_Status status;
     while (!iprobe(source, tag, &status))
     {
@@ -496,6 +564,8 @@ MpiComm& MpiComm::mutableSession()
 MpiComm& MpiComm::mutableLocalSession()
 {
     TLLM_LOG_TRACE("%s start", __PRETTY_FUNCTION__);
+    // Runtime initialization can request the local session; finish it before taking the static initializer's guard.
+    initialize();
     static MpiComm localSession = initLocalSession();
     TLLM_LOG_TRACE("%s stop", __PRETTY_FUNCTION__);
     return localSession;
@@ -544,9 +614,16 @@ MpiComm::~MpiComm() noexcept
 #if ENABLE_MULTI_DEVICE
     if (mFreeComm && mComm)
     {
-        if (MPI_Comm_free(&mComm) != MPI_SUCCESS)
+        // Calling MPI_Comm_free after MPI has been finalized is undefined behavior.
+        // We need this check to prevent heap corruption during program exit when
+        // static MpiComm objects are created.
+        int finalized = 0;
+        if (MPI_Finalized(&finalized) == MPI_SUCCESS && !finalized)
         {
-            TLLM_LOG_ERROR("MPI_Comm_free failed");
+            if (MPI_Comm_free(&mComm) != MPI_SUCCESS)
+            {
+                TLLM_LOG_ERROR("MPI_Comm_free failed");
+            }
         }
     }
 #endif // ENABLE_MULTI_DEVICE
@@ -635,6 +712,88 @@ void MpiWaitThread::notifyStop()
     mRunning = false;
     mCondVar.notify_one();
     TLLM_LOG_TRACE("%s: %s stop", mName.c_str(), __PRETTY_FUNCTION__);
+}
+
+MpiProgressThread::MpiProgressThread(MPI_Comm comm, std::chrono::microseconds interval, int probeTag)
+    : mComm{comm}
+    , mInterval{interval}
+    , mProbeTag{probeTag}
+{
+#if ENABLE_MULTI_DEVICE
+    TLLM_CHECK_WITH_INFO(interval.count() > 0, "MPI progress thread interval must be positive, got %lld us",
+        static_cast<long long>(interval.count()));
+    int provided = MPI_THREAD_SINGLE;
+    TLLM_MPI_CHECK(MPI_Query_thread(&provided));
+    TLLM_CHECK_WITH_INFO(provided == MPI_THREAD_MULTIPLE,
+        "MPI progress thread needs MPI_THREAD_MULTIPLE, but MPI provides thread level %d", provided);
+    mRunning.store(true);
+    mThread = std::thread(&MpiProgressThread::run, this);
+#else
+    TLLM_THROW("Multi device support is disabled.");
+#endif // ENABLE_MULTI_DEVICE
+}
+
+MpiProgressThread::~MpiProgressThread()
+{
+    stop();
+}
+
+MPI_Comm MpiProgressThread::commFromFortranHandle(int64_t fortranHandle)
+{
+#if ENABLE_MULTI_DEVICE
+    return MPI_Comm_f2c(static_cast<MPI_Fint>(fortranHandle));
+#else
+    TLLM_THROW("Multi device support is disabled.");
+    return nullptr;
+#endif // ENABLE_MULTI_DEVICE
+}
+
+void MpiProgressThread::stop()
+{
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        mShouldStop = true;
+    }
+    mCondVar.notify_all();
+    std::lock_guard<std::mutex> joinLock(mJoinMutex);
+    if (mThread.joinable())
+    {
+        mThread.join();
+    }
+}
+
+bool MpiProgressThread::isRunning() const
+{
+    return mRunning.load();
+}
+
+std::uint64_t MpiProgressThread::getNumProbes() const
+{
+    return mNumProbes.load(std::memory_order_relaxed);
+}
+
+void MpiProgressThread::run()
+{
+#if ENABLE_MULTI_DEVICE
+#ifndef _WIN32
+    pthread_setname_np(pthread_self(), "mpi_progress");
+#endif
+    std::unique_lock<std::mutex> lock(mMutex);
+    while (!mCondVar.wait_for(lock, mInterval, [this] { return mShouldStop; }))
+    {
+        lock.unlock();
+        int flag = 0;
+        int const rc = MPI_Iprobe(MPI_ANY_SOURCE, mProbeTag, mComm, &flag, MPI_STATUS_IGNORE);
+        mNumProbes.fetch_add(1, std::memory_order_relaxed);
+        lock.lock();
+        if (rc != MPI_SUCCESS)
+        {
+            TLLM_LOG_ERROR("MPI progress thread: MPI_Iprobe failed with error code %d; the thread stops.", rc);
+            break;
+        }
+    }
+#endif // ENABLE_MULTI_DEVICE
+    mRunning.store(false);
 }
 
 } // namespace tensorrt_llm::mpi

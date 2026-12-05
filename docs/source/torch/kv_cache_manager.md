@@ -2,9 +2,9 @@
 
 In Transformer-based models, the KV (Key-Value) Cache is a mechanism used to optimize decoding efficiency, particularly during autoregressive generation tasks.
 Since KV Cache requires memory to store, it is also an important resource.
-In TensorRT-LLM, KV Cache is managed by the `KVCacheManager`.
+In TensorRT LLM, KV Cache is managed by the `KVCacheManager`.
 
-For details of the TensorRT-LLM `KVCacheManager` implementation see [KV Cache Management](../advanced/kv-cache-management.md).
+For details of the TensorRT LLM `KVCacheManager` implementation see [KV Cache Management](../legacy/advanced/kv-cache-management.md).
 
 ## KV Cache Manager Introduction
 
@@ -24,7 +24,7 @@ The interfaces from `BaseResourceManager` include:
   If KV Cache is organized in blocks and free space is available within a block, actual allocation may not occur.
 - **update_resources**: Called at the end of each step for the current batch to update allocated resources.
   For KV Cache, updates may not be necessary, so this function currently performs no operations.
-  If KV Cache reuse is supported in Python, updates like KV Cache Radix Tree management occurs here.
+  If KV Cache reuse is supported in Python, updates like KV Cache Radix Tree management occur here.
 - **free_resources**: Called when a request finishes to free the resources allocated for that request.
   For KV Cache, if reuse is not enabled, the KV Cache memory used by the request should be recycled.
   In the C++ binding implementation, this might involve calling the binding's `remove_sequence` method to free the KV Cache memory related to that request.
@@ -37,13 +37,13 @@ There are also two interfaces designed for `CapacityScheduler`:
   `CapacityScheduler` uses this to sum up the total resources needed and determine if new requests can be accommodated.
 
 In addition to the `BaseResourceManager` interfaces, `KVCacheManager` has interfaces related to the `ModelEngine` in use.
-For `PyTorchModelEngine`, common interfaces include:
+For `ModelEngine`, common interfaces include:
 
 - **get_batch_cache_indices**: Takes a list of `LlmRequest` and returns a `Dict[List[int]]`, indicating the block IDs for each request.
 - **get_buffers**: Returns the buffer of the KV Cache pool for a given layer, used by the attention backend. The shape might be [`num_blocks`, 2, `num_tokens_per_block`, `num_kv_heads`, `head_dim`].
 - **get_num_free_blocks**: Returns the number of free blocks available for allocation.
 
-There are also interfaces for warming up `PyTorchModelEngine`, especially when using CUDA graphs:
+There are also interfaces for warming up `ModelEngine`, especially when using CUDA graphs:
 
 - **add_padding_request**: Adds a sequence of context length 1 to KV Cache as a warmup request.
   This is optional if CUDA Graph is not used in your proof of concept.
@@ -51,8 +51,8 @@ There are also interfaces for warming up `PyTorchModelEngine`, especially when u
 ## Customize KV Cache Manager
 
 To customize `KVCacheManager`, implement all the necessary interfaces.
-Then, integrate it into the `PyExecutor`. For the PyTorch backend, the relevant code is in [pytorch_model_registry.py](../../../tensorrt_llm/_torch/pyexecutor/backend_registries/pytorch_model_registry.py).
-In the `create_pytorch_model_based_executor` function, the `KVCacheManager` is instantiated as follows:
+Then, integrate it into the `PyExecutor`. For the PyTorch backend, the relevant code is in [_util.py](../../../tensorrt_llm/_torch/pyexecutor/_util.py).
+In `KvCacheCreator._create_kv_cache_manager`, the `KVCacheManager` is instantiated along these lines:
 
 ```python
     kv_cache_manager = KVCacheManager(

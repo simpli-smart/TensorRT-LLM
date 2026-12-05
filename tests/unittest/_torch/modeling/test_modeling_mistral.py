@@ -1,23 +1,43 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import contextlib
 import os
 import re
+from types import SimpleNamespace
 from typing import Any, Dict
 from unittest import mock
 
 import pytest
 import torch
 import transformers
+import transformers.models.mistral3
+from _torch.helpers import create_mock_cuda_graph_runner
+from PIL import Image
 from utils.util import getSMVersion
 
 import tensorrt_llm
 from tensorrt_llm import mapping as mapping_lib
 from tensorrt_llm._torch import metadata as metadata_lib
 from tensorrt_llm._torch import model_config as model_config_lib
-from tensorrt_llm._torch.attention_backend import utils as attention_utils
+from tensorrt_llm._torch.attention.backends import utils as attention_utils
 from tensorrt_llm._torch.models import modeling_mistral
-from tensorrt_llm._torch.pyexecutor import cuda_graph_runner, resource_manager
+from tensorrt_llm._torch.models.modeling_mistral import (
+    MistralHFInputProcessor,
+    MistralNativeInputProcessor,
+)
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
+    make_multimodal_encoder_model_config,
+)
+from tensorrt_llm._torch.models.modeling_utils import MetaInitMode
+from tensorrt_llm._torch.pyexecutor import resource_manager
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm.bindings import executor as executor_lib
+from tensorrt_llm.inputs.multimodal import MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalParams
+from tensorrt_llm.llmapi.llm_args import MultimodalConfig
 from tensorrt_llm.models import modeling_utils
+
+_PATCH_SIZE = 14
 
 
 @pytest.fixture
@@ -62,7 +82,7 @@ def mistral_small_3_1_24b_config():
             "num_attention_heads": 16,
             "num_channels": 3,
             "num_hidden_layers": 24,
-            "patch_size": 14,
+            "patch_size": _PATCH_SIZE,
             "rope_theta": 10000.0,
         },
         "vision_feature_layer": -1,
@@ -93,10 +113,9 @@ def init_hf_model(cls, config, dtype, device):
     Instead, we lazily instantiate the model, and initialize the weights only after moving it to
     the requested `device`.
     """
-    from transformers import modeling_utils as t_modeling_utils
-
-    with t_modeling_utils.no_init_weights():
-        model = cls(config).eval()
+    # transformers 5.x removed ``no_init_weights``; weights are initialized lazily
+    # via ``model.init_weights()`` below instead.
+    model = cls(config).eval()
 
     model.to(device=device)
     model.init_weights()
@@ -148,6 +167,63 @@ def test_mistral_3_vlm_rejects_disagg(mistral_small_3_1_24b_config):
                 )
             ),
         )
+
+
+def test_mistral_3_vlm_constructs_under_meta_init(mistral_small_3_1_24b_config):
+    config_dict = mistral_small_3_1_24b_config
+    config_dict["text_config"]["num_hidden_layers"] = 1
+    config_dict["vision_config"]["num_hidden_layers"] = 1
+
+    mistral_3_config = transformers.Mistral3Config.from_dict(config_dict)
+    model_config = model_config_lib.ModelConfig(pretrained_config=mistral_3_config)
+
+    with MetaInitMode():
+        model = modeling_mistral.Mistral3VLM(model_config)
+
+    assert "_image_token_ids" in dict(model.named_buffers())
+    assert "_image_token_ids" not in model.state_dict()
+    assert model._vision_tower is not None
+    assert model._multi_modal_projector is not None
+
+
+def test_mistral_3_vlm_disable_mm_encoder_skips_vision_modules(mistral_small_3_1_24b_config):
+    config_dict = mistral_small_3_1_24b_config
+    config_dict["text_config"]["num_hidden_layers"] = 1
+    config_dict["vision_config"]["num_hidden_layers"] = 1
+    model_config = model_config_lib.ModelConfig(
+        pretrained_config=transformers.Mistral3Config.from_dict(config_dict),
+        mapping=mapping_lib.Mapping(world_size=4, tp_size=4, enable_attention_dp=True),
+        multimodal_config=MultimodalConfig(encoder_data_parallel_size=2),
+    )
+    make_multimodal_encoder_model_config(model_config)
+    assert model_config._mm_encoder_parallel_layout.collective
+
+    with MetaInitMode():
+        model = modeling_mistral.Mistral3VLM(model_config.copy_with(disable_mm_encoder=True))
+
+    assert not model._encoder_parallel_layout.collective
+    assert not model._encoder_parallel_layout.distributes_items
+    assert model._vision_tower is None
+    assert model._multi_modal_projector is None
+    assert not any(
+        name.startswith(("_vision_tower", "_multi_modal_projector"))
+        for name, _ in model.named_parameters()
+    )
+
+    with mock.patch.object(model.llm, "load_weights") as load_llm_weights:
+        model.load_weights({})
+    load_llm_weights.assert_called_once()
+
+    multimodal_params = MultimodalParams(
+        multimodal_data={
+            "image": {
+                "pixel_values": torch.empty(1, 3, _PATCH_SIZE, _PATCH_SIZE),
+                "image_sizes": [[_PATCH_SIZE, _PATCH_SIZE]],
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="require a local multimodal encoder"):
+        model.encode_multimodal_inputs([multimodal_params])
 
 
 @pytest.mark.parametrize("quant_algo", [None, "FP8"])
@@ -398,6 +474,8 @@ def test_mistral_3_vlm_allclose_to_hf(mistral_small_3_1_24b_config, backend, use
         ]
         gen_position_ids = torch.cat(gen_position_ids).unsqueeze(0).cuda()
 
+        graph_runner = create_mock_cuda_graph_runner(1) if use_cuda_graph else None
+
         def run_forward(input_ids, position_ids, attn_metadata):
             attn_metadata.prepare()
             if not use_cuda_graph:
@@ -405,22 +483,19 @@ def test_mistral_3_vlm_allclose_to_hf(mistral_small_3_1_24b_config, backend, use
                     input_ids=input_ids, position_ids=position_ids, attn_metadata=attn_metadata
                 )
             else:
-                graph_runner = cuda_graph_runner.DecodingCUDAGraphRunner(
-                    attn_metadata.max_num_requests, "cuda", attn_metadata
-                )
-                graph_runner.capture(lambda inputs: mistral.forward(**inputs))
+                inputs = {
+                    "input_ids": input_ids,
+                    "position_ids": position_ids,
+                    "attn_metadata": attn_metadata,
+                }
+                key = KeyType(batch_size=1, draft_len=0)
+                graph_runner.capture(key, lambda inputs: mistral.forward(**inputs), inputs)
 
                 for _ in range(2):
                     # Run it twice. This helps us catch problems if buffers are accidentally reallocated
                     # in prepare().
                     attn_metadata.prepare()
-                    logits = graph_runner.run(
-                        {
-                            "input_ids": input_ids,
-                            "position_ids": position_ids,
-                            "attn_metadata": attn_metadata,
-                        }
-                    )
+                    logits = graph_runner.replay(key, inputs)
                 return logits
 
         if use_cuda_graph:
@@ -438,3 +513,504 @@ def test_mistral_3_vlm_allclose_to_hf(mistral_small_3_1_24b_config, backend, use
             )
 
         torch.testing.assert_close(logits, ref.logits[:, -1].float(), atol=0.4, rtol=0.4)
+        if graph_runner is not None:
+            graph_runner.clear()
+
+
+@pytest.mark.parametrize(
+    "in_shapes, image_sizes, expected_out_shape",
+    [
+        (
+            [(2, 3, 100, 150), (1, 3, 200, 100), (3, 3, 120, 180)],
+            [
+                [[92, 150], [100, 73]],
+                [[200, 100]],
+                [[37, 130], [120, 83], [73, 180]],
+            ],
+            [6, 3, 200, 180],
+        ),
+        # Single batch, single image.
+        (
+            [(1, 3, 64, 128)],
+            [[[64, 128]]],
+            [1, 3, 64, 128],
+        ),
+        # Same max size across batches.
+        (
+            [(2, 3, 59, 59), (1, 3, 59, 59), (5, 3, 59, 59)],
+            [
+                [[13, 59], [59, 17]],
+                [[59, 59]],
+                [[19, 29], [59, 31], [17, 54], [13, 59], [11, 37]],
+            ],
+            [8, 3, 59, 59],
+        ),
+    ],
+)
+def test_batch_pixel_values(in_shapes, image_sizes, expected_out_shape):
+    # Test case 1: Basic functionality with different sized images
+    pixel_values = [torch.randn(*shape) for shape in in_shapes]
+    image_sizes = [torch.tensor(size) for size in image_sizes]
+
+    batched_pixels, batched_sizes = modeling_mistral.Mistral3VLM.batch_pixel_values(
+        pixel_values, image_sizes
+    )
+
+    # Check output shapes
+    assert list(batched_pixels.shape) == expected_out_shape
+    assert list(batched_sizes.shape) == [expected_out_shape[0], 2]
+
+    # Check that the original image data is preserved (with padding).
+    start_idx = 0
+    for original_values in pixel_values:
+        batch_size = original_values.shape[0]
+        end_idx = start_idx + batch_size
+        orig_h, orig_w = original_values.shape[-2:]
+        padded_values = batched_pixels[start_idx:end_idx, :, :orig_h, :orig_w]
+        torch.testing.assert_close(padded_values, original_values)
+
+        start_idx += batch_size
+
+
+@pytest.mark.parametrize("height, width", [(37, 91), (128, 256), (512, 512)])
+@torch.no_grad()
+def test_processor_get_num_tokens_per_image(
+    tmp_path,
+    mistral_small_3_1_24b_config,
+    height,
+    width,
+):
+    # NOTES:
+    # 1. Setting up a fake model checkpoint that `AutoTokenizer.from_pretrained` /
+    #    `AutoProcessor.from_pretrained` is too involved (need at least several config JSONs, as well
+    #    as tokenizer files like vocab files, etc.).
+    # 2. On the other hand, using an actual model checkpoint for what should be a simple unit test
+    #    feels overkill.
+    # We therefore settle for this intermediate approach where we check that the expected calls are
+    # are made by mocking the auto classes out.
+
+    mistral_3_config = transformers.Mistral3Config.from_dict(mistral_small_3_1_24b_config)
+
+    with mock.patch(
+        "tensorrt_llm._torch.models.modeling_mistral.AutoProcessor"
+    ) as mocked_auto_processor:
+        input_processor = modeling_mistral.MistralHFInputProcessor(
+            model_path=str(tmp_path),
+            config=mistral_3_config,
+            tokenizer=mock.MagicMock(),
+        )
+
+    input_processor.get_num_tokens_per_image(
+        image=Image.new("RGB", (width, height), color=(255, 128, 0))
+    )
+
+    mocked_auto_processor.from_pretrained.return_value._get_num_multimodal_tokens.assert_called_once_with(
+        [(height, width)]
+    )
+
+
+def test_mistral_attention_swa_wiring():
+    """Verify MistralAttention.forward passes sliding_window to Attention.forward."""
+    config = transformers.MistralConfig(
+        hidden_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        sliding_window=4096,
+    )
+    mc = model_config_lib.ModelConfig(
+        pretrained_config=config,
+        mapping=mapping_lib.Mapping(world_size=1, tp_size=1, rank=0),
+    )
+    attn = modeling_mistral.MistralAttention(mc, layer_idx=0)
+
+    with mock.patch(
+        "tensorrt_llm._torch.models.modeling_mistral.Attention.forward"
+    ) as mocked_forward:
+        attn.forward(position_ids=None, hidden_states=None, attn_metadata=None)
+
+    mocked_forward.assert_called_once()
+    _, call_kwargs = mocked_forward.call_args
+    assert call_kwargs["attention_window_size"] == config.sliding_window
+
+
+def test_mistral_attention_swa_none_when_unset():
+    """Verify MistralAttention.forward passes None when sliding_window is unset."""
+    config = transformers.MistralConfig(
+        hidden_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        sliding_window=None,
+    )
+    mc = model_config_lib.ModelConfig(
+        pretrained_config=config,
+        mapping=mapping_lib.Mapping(world_size=1, tp_size=1, rank=0),
+    )
+    attn = modeling_mistral.MistralAttention(mc, layer_idx=0)
+
+    with mock.patch(
+        "tensorrt_llm._torch.models.modeling_mistral.Attention.forward"
+    ) as mocked_forward:
+        attn.forward(position_ids=None, hidden_states=None, attn_metadata=None)
+
+    mocked_forward.assert_called_once()
+    _, call_kwargs = mocked_forward.call_args
+    assert call_kwargs["attention_window_size"] is None
+
+
+def test_mistral_attention_swa_layer_types():
+    """Ministral-style layer_types: sliding layers get SWA, full layers get None."""
+    config = transformers.MistralConfig(
+        hidden_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        sliding_window=32768,
+    )
+    # Ministral pattern: alternating sliding/full attention
+    config.layer_types = [
+        "sliding_attention",
+        "full_attention",
+        "sliding_attention",
+        "full_attention",
+    ]
+
+    mc = model_config_lib.ModelConfig(
+        pretrained_config=config,
+        mapping=mapping_lib.Mapping(world_size=1, tp_size=1, rank=0),
+    )
+
+    # Layer 0: sliding_attention → should use SWA
+    attn_sliding = modeling_mistral.MistralAttention(mc, layer_idx=0)
+    assert attn_sliding.attention_window_size == 32768
+
+    # Layer 1: full_attention → should be None
+    attn_full = modeling_mistral.MistralAttention(mc, layer_idx=1)
+    assert attn_full.attention_window_size is None
+
+
+# ---------------------------------------------------------------------------
+# Deterministic dummy-input sizing (Mistral3 / Pixtral input processor).
+#
+# CPU-only unit tests for the encoder-profiling dummy contract: reach into
+# MistralHFInputProcessor directly (no model load) and stub the geometry the
+# dummy math reads. The ViT token unit is the pre-merge patch count
+# ``(h//patch)*(w//patch)`` -- deliberately *not* the hashing path's LLM-side
+# Pixtral count with framing tokens.
+# ---------------------------------------------------------------------------
+def _make_dummy_processor(
+    *,
+    patch_size: int = 14,
+    spatial_merge_size: int = 2,
+    image_size: int = 1540,
+    num_channels: int = 3,
+    processor_cls: type[MistralHFInputProcessor]
+    | type[MistralNativeInputProcessor] = MistralHFInputProcessor,
+    geometry_from_processor: bool = False,
+) -> MistralHFInputProcessor | MistralNativeInputProcessor:
+    """Construct a processor stub with just the geometry the dummy math reads.
+
+    Bypasses the real ``__init__`` (tokenizer/processor loading). By default the
+    empty ``_processor`` forces ``_vision_geometry`` to fall back to
+    ``vision_config`` (the HF ``mistral3`` path); ``geometry_from_processor``
+    instead exposes ``patch_size``/``image_size`` on the processor -- the
+    mistral-common source (``mm_config.image_patch_size`` / ``max_image_size``)
+    -- and blanks them on ``vision_config`` so a regression that ignores the
+    processor is caught. ``processor_cls`` selects the frontend; both share the
+    same encoder contract.
+    """
+    instance = processor_cls.__new__(processor_cls)
+    instance._config = SimpleNamespace(
+        vision_config=SimpleNamespace(
+            patch_size=None if geometry_from_processor else patch_size,
+            image_size=None if geometry_from_processor else image_size,
+            num_channels=num_channels,
+        ),
+        spatial_merge_size=spatial_merge_size,
+    )
+    instance._processor = (
+        SimpleNamespace(patch_size=patch_size, image_size=image_size)
+        if geometry_from_processor
+        else SimpleNamespace()
+    )
+    instance._dtype = torch.float16
+    return instance
+
+
+def _make_text_only_native_processor() -> MistralNativeInputProcessor:
+    """A mistral-native processor for a checkpoint with no vision encoder.
+
+    ``MistralNativeInputProcessor`` serves every ``checkpoint_format="mistral"``
+    checkpoint, so `adapt_config_dict` leaves `vision_config` unset for the
+    text-only / MoE / mamba / audio shapes. Deliberately stubs *nothing* beyond
+    that config: the encoder geometry must not be reached at all, so dropping
+    the guard surfaces as an `AttributeError` rather than a soft assertion.
+    """
+    instance = MistralNativeInputProcessor.__new__(MistralNativeInputProcessor)
+    instance._config = SimpleNamespace()
+    return instance
+
+
+def test_dummy_mm_max_tokens_per_item_is_image_only():
+    proc = _make_dummy_processor(patch_size=14, image_size=1540)
+    demand = proc.get_mm_max_tokens_per_item()
+    assert set(demand) == {"image"}
+    # max square = 1540 (a multiple of patch*merge=28); patches = (1540/14)^2.
+    assert demand["image"] == (1540 // 14) ** 2 == 110**2
+
+
+def test_attention_metadata_capacity_uses_token_budget():
+    proc = _make_dummy_processor(spatial_merge_size=2)
+
+    assert proc.get_mm_encoder_attention_metadata_capacity(max_num_tokens=100) == {"attention": 25}
+    assert proc.get_mm_encoder_attention_metadata_capacity(max_num_tokens=12) == {"attention": 3}
+
+
+def test_mistral_item_metadata_separates_patch_and_embedding_units():
+    processor = _make_dummy_processor()
+
+    metadata = processor.get_mm_item_metadata([], {"image": {"image_sizes": [[28, 56], [56, 56]]}})
+
+    assert metadata.item_refs == (("image", 0), ("image", 1))
+    assert metadata.encoder_token_lengths == (8, 16)
+    assert metadata.output_embedding_lengths == (2, 4)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "sizes, encoder_lengths, embedding_lengths",
+    [
+        ([[42, 56]], [12], [2]),
+        ([[28, 56], [28, 56]], [8, 8], [2, 2]),
+        ([[28, 56], [56, 84]], [8, 24], [2, 6]),
+    ],
+)
+def test_native_processed_images_preserve_item_sizes(
+    sizes: list[list[int]], encoder_lengths: list[int], embedding_lengths: list[int]
+) -> None:
+    """Keep unpadded per-image geometry through native processing and scheduling."""
+    proc = _make_dummy_processor(processor_cls=MistralNativeInputProcessor)
+    pixels = [
+        torch.full((3, height, width), float(i + 1)) for i, (height, width) in enumerate(sizes)
+    ]
+    encoded = SimpleNamespace(tokens=[1, 2, 3], images=[pixel.numpy() for pixel in pixels])
+    tokenizer = SimpleNamespace(
+        mistral=mock.Mock(),
+        instruct=SimpleNamespace(
+            mm_encoder=mock.Mock(
+                spec=modeling_mistral.ImageEncoder,
+                mm_config=SimpleNamespace(image_patch_size=14, max_image_size=1540),
+            )
+        ),
+    )
+    tokenizer.mistral.encode_chat_completion.return_value = encoded
+    proc._processor = modeling_mistral.MistralCommonImageProcessor(tokenizer, proc.dtype)
+    input_ids, extra = proc.call_with_text_prompt(
+        {
+            "prompt": "Describe these images.",
+            "multi_modal_data": {"image": [Image.new("RGB", (w, h)) for h, w in sizes]},
+        },
+        tensorrt_llm.SamplingParams(),
+    )
+
+    assert input_ids == [1, 2, 3]
+    image = extra["multimodal_data"]["image"]
+    assert image["image_sizes"] == sizes
+    assert image["pixel_values"].shape == (
+        len(sizes),
+        3,
+        max(h for h, _ in sizes),
+        max(w for _, w in sizes),
+    )
+    for i, ((height, width), pixel) in enumerate(zip(sizes, pixels)):
+        torch.testing.assert_close(
+            image["pixel_values"][i, :, :height, :width], pixel.to(proc.dtype)
+        )
+        assert torch.count_nonzero(image["pixel_values"][i, :, height:]) == 0
+        assert torch.count_nonzero(image["pixel_values"][i, :, :, width:]) == 0
+    metadata = proc.get_mm_item_metadata(input_ids, extra["multimodal_data"])
+    metadata.validate()
+    assert metadata.item_refs == tuple(("image", i) for i in range(len(sizes)))
+    assert metadata.encoder_token_lengths == tuple(encoder_lengths)
+    assert metadata.output_embedding_lengths == tuple(embedding_lengths)
+
+
+@pytest.mark.parametrize("budget", [1024, 4096, 8192])
+def test_dummy_get_size_for_max_tokens_fits_and_aligns(budget):
+    proc = _make_dummy_processor()
+    size = proc.get_size_for_max_tokens(max_tokens=budget)
+    unit = 14 * 2  # patch * spatial_merge_size
+    assert size["width"] == size["height"]
+    assert size["width"] % unit == 0
+    patches = (size["width"] // 14) * (size["height"] // 14)
+    assert patches <= budget
+    # Adding one more aligned step would exceed the budget (saturated).
+    nxt = size["width"] + unit
+    assert (nxt // 14) ** 2 > budget or nxt > 1540
+
+
+def test_dummy_get_size_rejects_non_positive_budget():
+    proc = _make_dummy_processor()
+    with pytest.raises(ValueError, match=r"max_tokens must be positive"):
+        proc.get_size_for_max_tokens(max_tokens=0)
+
+
+def test_dummy_get_dummy_mm_data_rejects_negative_item_count():
+    proc = _make_dummy_processor()
+    with pytest.raises(ValueError, match=r"item counts must be nonnegative"):
+        proc.get_dummy_mm_data(max_num_encoder_tokens=1024, mm_counts={"image": -1})
+
+
+@pytest.mark.parametrize("budget", [4096, 8192])
+def test_dummy_get_dummy_mm_data_saturates_budget(budget):
+    proc = _make_dummy_processor()
+    image = proc.get_dummy_mm_data(
+        max_num_encoder_tokens=budget,
+        mm_counts={"image": 1},
+        dtype=torch.float16,
+    )["image"]
+    pixel_values = image["pixel_values"]
+    num_images, channels, height, width = pixel_values.shape
+    assert num_images == 1
+    assert channels == 3
+    assert image["image_sizes"] == [[height, width]]
+    per_image = (height // 14) * (width // 14)
+    assert per_image <= budget
+    assert 2 * per_image > budget
+
+
+def test_dummy_get_dummy_mm_data_respects_requested_item_count():
+    proc = _make_dummy_processor(image_size=448)
+    image = proc.get_dummy_mm_data(
+        max_num_encoder_tokens=8192,
+        mm_counts={"image": 3},
+        dtype=torch.float16,
+    )["image"]
+
+    assert image["pixel_values"].shape[0] == 3
+
+
+@pytest.mark.cpu_only
+def test_dummy_mm_data_satisfies_the_encoder_input_contract():
+    """Startup passes the processor's dummy and its item metadata directly to the encoder."""
+    proc = _make_dummy_processor(image_size=56)
+    data = proc.get_dummy_mm_data(
+        max_num_encoder_tokens=32, mm_counts={"image": 2}, dtype=torch.float16
+    )
+    param = MultimodalParams(multimodal_data=data)
+    encoder = _MistralCpuEncoder(patch_size=14, merge_size=2)
+
+    embeddings = encoder.encode_multimodal_inputs([param])
+
+    per_image = embeddings.split(param.item_metadata.output_embedding_lengths)
+    assert [image.shape for image in per_image] == [(4, 3), (4, 3)]
+    assert embeddings.dtype == torch.float16
+
+
+# ---------------------------------------------------------------------------
+# MM encoder item scheduling is enabled from the *model* class
+# (`Mistral3VLM.supports_mm_encoder_item_scheduling`), but the contract it
+# implies is required of the *input processor*, and `create_input_processor`
+# picks the processor from `checkpoint_format` alone. Both Mistral frontends
+# therefore have to satisfy the contract.
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "processor_cls, geometry_from_processor",
+    [(MistralHFInputProcessor, False), (MistralNativeInputProcessor, True)],
+    ids=["hf-config", "native-processor"],
+)
+@pytest.mark.cpu_only
+def test_both_mistral_processors_satisfy_item_scheduling_contract(
+    processor_cls: type[MistralHFInputProcessor] | type[MistralNativeInputProcessor],
+    geometry_from_processor: bool,
+) -> None:
+    """Check encoder budgets, request metadata, and dummy inputs for both frontends."""
+    proc = _make_dummy_processor(
+        processor_cls=processor_cls, geometry_from_processor=geometry_from_processor
+    )
+    budget = 8192
+
+    # Exercise the sequence `ModelEngine.__init__` runs for item scheduling.
+    max_tokens_per_item = proc.get_mm_max_tokens_per_item()
+    assert max_tokens_per_item == {"image": 12100}
+
+    capacity = proc.get_mm_encoder_attention_metadata_capacity(budget)
+    assert capacity == {"attention": 2048}
+
+    max_output_embeddings = proc.get_max_mm_encoder_output_embeddings(budget)
+    assert max_output_embeddings == 2048
+
+    # ...and the request-routing hook, which gates the item-scheduled path.
+    metadata = proc.get_mm_item_metadata([], {"image": {"image_sizes": [[28, 56]]}})
+    assert metadata is not None
+    metadata.validate()
+    assert metadata.item_refs == (("image", 0),)
+    assert metadata.encoder_token_lengths == (8,)
+    assert metadata.output_embedding_lengths == (2,)
+
+    dummy = proc.get_dummy_mm_data(max_num_encoder_tokens=16, mm_counts={"image": 1})
+    assert dummy["image"]["pixel_values"].shape == (1, 3, 56, 56)
+    assert dummy["image"]["pixel_values"].dtype == proc.dtype
+    assert dummy["image"]["image_sizes"] == [[56, 56]]
+    dummy_metadata = proc.get_mm_item_metadata([], dummy)
+    assert dummy_metadata is not None
+    dummy_metadata.validate()
+    assert dummy_metadata.item_refs == (("image", 0),)
+    assert dummy_metadata.encoder_token_lengths == (16,)
+    assert dummy_metadata.output_embedding_lengths == (4,)
+
+
+# The native processor is shared by every `checkpoint_format="mistral"`
+# checkpoint, including the text-only / MoE / mamba / audio shapes that carry no
+# `vision_config` at all. Those must keep the base class's neutral behaviour
+# rather than raising `AttributeError` out of the encoder geometry -- the engine
+# calls `get_mm_max_tokens_per_item` unconditionally.
+@pytest.mark.cpu_only
+def test_text_only_native_checkpoint_reports_no_encoder_geometry() -> None:
+    proc = _make_text_only_native_processor()
+
+    assert proc.get_mm_max_tokens_per_item() == {}
+    assert proc.get_max_mm_encoder_output_embeddings(8192) is None
+    assert proc.get_mm_encoder_attention_metadata_capacity(8192) is None
+    # A text-only request carries no image payload, which the routing hook
+    # already treats as "not item-scheduled".
+    assert proc.get_mm_item_metadata([], {}) is None
+    assert proc.get_mm_item_metadata([], {"image": {"image_sizes": [[28, 56]]}}) is None
+
+    # The memory profiler treats `NotImplementedError` as "skip MM profiling".
+    with pytest.raises(NotImplementedError):
+        proc.get_dummy_mm_data(max_num_encoder_tokens=8192, mm_counts={"image": 1})
+
+
+class _MistralCpuEncoder(modeling_mistral.Mistral3VLM):
+    def __init__(self, patch_size=1, merge_size=1):
+        torch.nn.Module.__init__(self)
+        self.patch_size = patch_size
+        self._vision_tower = self._tower
+        self._multi_modal_projector = lambda features, sizes: features[:: merge_size**2]
+
+    def _tower(self, pixel_values, image_sizes):
+        return torch.cat(
+            [
+                image[:, : height : self.patch_size, : width : self.patch_size].flatten(1).T
+                for image, (height, width) in zip(pixel_values, image_sizes, strict=True)
+            ]
+        ).unsqueeze(0)
+
+
+@pytest.mark.cpu_only
+def test_mistral_encoder_batches_mixed_sizes_across_requests():
+    processor = _make_dummy_processor(patch_size=1, spatial_merge_size=1, image_size=4)
+    pixels = torch.arange(24, dtype=torch.float32).reshape(2, 1, 4, 3)
+    small = torch.arange(6, dtype=torch.float32).reshape(1, 1, 2, 3) + 100
+    params = []
+    for batch, sizes in ((pixels, [[2, 3], [4, 2]]), (small, torch.tensor([[2, 3]]))):
+        data = {"image": {"pixel_values": batch, "image_sizes": sizes}}
+        data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = processor.get_mm_item_metadata([], data)
+        params.append(MultimodalParams(multimodal_data=data))
+
+    encoder = _MistralCpuEncoder()
+    selected = encoder.build_multimodal_encoder_input(params[0], [0], "image")
+    torch.testing.assert_close(selected.multimodal_data["image"]["pixel_values"], pixels[:1, :, :2])
+    expected = torch.cat(
+        (pixels[0, :, :2].flatten(), pixels[1, :, :, :2].flatten(), small.flatten())
+    )
+    torch.testing.assert_close(encoder.encode_multimodal_inputs(params).flatten(), expected)

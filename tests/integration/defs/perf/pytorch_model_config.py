@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,14 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # -*- coding: utf-8 -*-
-"""
-Model pytorch yaml config for trtllm-bench perf tests
-"""
+"""PyTorch model configuration for the performance benchmarks."""
 
-from tensorrt_llm.llmapi import KvCacheConfig
+import copy
+from functools import cache
+from pathlib import Path
+
+import yaml
+
+from ..conftest import get_llm_root, get_sm_version, llm_models_root
 
 
-def recursive_update(d, u):
+def recursive_update(d: dict, u: dict) -> dict:
     for k, v in u.items():
         if isinstance(v, dict) and isinstance(d.get(k), dict):
             recursive_update(d[k], v)
@@ -29,182 +33,434 @@ def recursive_update(d, u):
     return d
 
 
+@cache
+def _read_yaml(path: str) -> dict:
+    with (Path(get_llm_root()) / path).open() as stream:
+        data = yaml.safe_load(stream)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a YAML mapping in {path!r}")
+    return data
+
+
+# Named settings selected by the cfg: suffix in the test lists.
+_PERF_PRESETS = {
+    'gemma4_nvfp4': {
+        # Gemma 4 uses 512-wide heads and defaults to TRTLLM on SM107.
+        '_sm_overrides': {
+            107: {
+                'attn_backend': 'FLASHINFER'
+            }
+        },
+        'enable_chunked_prefill': True,
+        'kv_cache_config.dtype': 'fp8',
+        'kv_cache_config.enable_partial_reuse': False,
+    },
+    'glm52_fp4': {
+        'cuda_graph_config.enable_padding': True,
+        'cuda_graph_config.max_batch_size': 128,
+        'enable_attention_dp': True,
+        'enable_chunked_prefill': True,
+        'max_seq_len': 10240,
+        'moe_config.backend': 'CUTEDSL',
+    },
+    'glm53_flash_bf16_kv': {
+        'speculative_config.decoding_type': 'MTP',
+        'speculative_config.max_draft_len': 3,
+        'cuda_graph_config.max_batch_size': 32,
+        'disable_mm_encoder': True,
+        'enable_chunked_prefill': True,
+        'kv_cache_config.dtype': 'auto',
+        'kv_cache_config.enable_block_reuse': True,
+        'kv_cache_config.mamba_state_config': {
+            'additional_snapshot_offsets_from_end': [0]
+        },
+        'kv_cache_config.tokens_per_block': 128,
+        'max_seq_len': 16384,
+        'modeling_v2': 'require',
+    },
+    'glm53_flash_fp8': {
+        'disable_mm_encoder': True,
+        'enable_chunked_prefill': True,
+        'cuda_graph_config.max_batch_size': 64,
+        'kv_cache_config.enable_block_reuse': False,
+        'kv_cache_config.free_gpu_memory_fraction': 0.5,
+        'max_seq_len': 16384,
+        'moe_config.backend': 'TRTLLM',
+    },
+    'glm53_flash_dep4_mtp': {
+        'enable_attention_dp': True,
+        'speculative_config.decoding_type': 'MTP',
+        'speculative_config.max_draft_len': 3,
+        'max_seq_len': 8192,
+    },
+    'glm53_flash_nvfp4': {
+        'disable_mm_encoder': True,
+        'enable_chunked_prefill': True,
+        'cuda_graph_config.max_batch_size': 64,
+        'kv_cache_config.enable_block_reuse': False,
+        'kv_cache_config.dtype': 'fp8',
+        'max_seq_len': 8192,
+        'modeling_v2': 'require',
+    },
+    'glm53_fp8': {
+        'enable_chunked_prefill': True,
+        'kv_cache_config.enable_block_reuse': False,
+        'kv_cache_config.dtype': 'fp8',
+        'max_seq_len': 16384,
+        'stream_interval': 10,
+        'moe_config.backend': 'DEEPGEMM',
+    },
+    'gpt_oss_eagle3': {
+        'enable_autotuner': False,
+        'enable_chunked_prefill': True,
+        'kv_cache_config.enable_block_reuse': False,
+        'speculative_config': {
+            'speculative_model_dir':
+            '${LLM_MODELS_ROOT}/gpt_oss/gpt-oss-120b-Eagle3',
+            'decoding_type': 'Eagle',
+            'max_draft_len': 3,
+        },
+    },
+    'gpt_oss_eagle3_throughput': {
+        'enable_autotuner': False,
+        'speculative_config': {
+            'speculative_model_dir':
+            '${LLM_MODELS_ROOT}/gpt_oss/gpt-oss-120b-Eagle3-throughput',
+            'decoding_type': 'Eagle',
+            'max_draft_len': 3,
+        },
+    },
+    'kimi_k3_dep8': {
+        'enable_chunked_prefill': True,
+        'kv_cache_config.enable_block_reuse': False,
+        'kv_cache_config.tokens_per_block': 64,
+        'cuda_graph_config.max_batch_size': 8,
+        'enable_attention_dp': True,
+        'kv_cache_config.dtype': 'nvfp4',
+        'max_seq_len': 8192,
+        'moe_config.backend': 'CUTLASS',
+        'moe_config.max_num_tokens': 131072,
+        'moe_config.use_low_precision_moe_combine': True,
+    },
+    'kimi_k3_streaming': {
+        'enable_chunked_prefill': True,
+        'kv_cache_config.enable_block_reuse': False,
+        'kv_cache_config.tokens_per_block': 64,
+        'cuda_graph_config.enable_padding': False,
+        'cuda_graph_config.max_batch_size': 16,
+        'max_seq_len': 9344,
+        'stream_interval': 10,
+    },
+    'lightning_mtp': {
+        'speculative_config.decoding_type': 'MTP',
+        'speculative_config.max_draft_len': 3,
+        'kv_cache_config.mamba_ssm_cache_dtype': 'float16',
+        'kv_cache_config.mamba_ssm_stochastic_rounding': True,
+        'kv_cache_config.mamba_ssm_philox_rounds': 5,
+        'enable_chunked_prefill': True,
+        'num_postprocess_workers': 4,
+        'stream_interval': 10,
+        'kv_cache_config.mamba_state_config.periodic_snapshot_interval': 8192,
+        'kv_cache_config.free_gpu_memory_fraction': 0.8,
+    },
+    'minimax_m3': {
+        'kv_cache_config.enable_block_reuse': False,
+        'sparse_attention_config.algorithm': 'minimax_m3',
+    },
+    'minimax_m31_flash': {
+        'kv_cache_config.enable_block_reuse': False,
+        'sparse_attention_config.algorithm': 'minimax_m3',
+        'sparse_attention_config.implementation': 'msa',
+        'sparse_attention_config.indexer_kv_dtype': 'fp8',
+        'sparse_attention_config.fuse_qkv_index_projection': True,
+        'modeling_v2': 'require',
+        'kv_cache_config.dtype': 'nvfp4',
+        'cuda_graph_config.max_batch_size': 64,
+        'max_seq_len': 16384,
+    },
+    'minimax_m31_flash_dspark7': {
+        'kv_cache_config.enable_block_reuse': False,
+        'sparse_attention_config.algorithm': 'minimax_m3',
+        'sparse_attention_config.implementation': 'msa',
+        'sparse_attention_config.indexer_kv_dtype': 'fp8',
+        'sparse_attention_config.fuse_qkv_index_projection': True,
+        'modeling_v2': 'require',
+        'kv_cache_config.dtype': 'nvfp4',
+        'cuda_graph_config.max_batch_size': 64,
+        'max_seq_len': 16384,
+        'speculative_config': {
+            'decoding_type': 'DSpark',
+            'max_draft_len': 7,
+            'speculative_model': '${LLM_MODELS_ROOT}/MiniMax-M3.1-Flash/dspark',
+        },
+    },
+    'minimax_m3_fp4': {
+        'kv_cache_config.enable_block_reuse': False,
+        'sparse_attention_config.algorithm': 'minimax_m3',
+        'enable_attention_dp': True,
+        'kv_cache_config.dtype': 'fp8',
+        'kv_cache_config.free_gpu_memory_fraction': 0.6,
+        'max_seq_len': 4096,
+        'moe_config.backend': 'CUTLASS',
+        'sparse_attention_config.implementation': 'msa',
+    },
+    'minimax_m3_fp4_bench': {
+        'kv_cache_config.enable_block_reuse': False,
+        'sparse_attention_config.algorithm': 'minimax_m3',
+        'max_seq_len': 2560,
+        'enable_attention_dp': True,
+        'cuda_graph_config.enable_padding': True,
+        'stream_interval': 10,
+        'num_postprocess_workers': 4,
+        'kv_cache_config.dtype': 'fp8',
+        'moe_config.backend': 'CUTLASS',
+        'sparse_attention_config.implementation': 'msa',
+    },
+    'nano_omni': {
+        'cuda_graph_config.max_batch_size': 1,
+        'enable_chunked_prefill': True,
+        'kv_cache_config.free_gpu_memory_fraction': 0.8,
+        'kv_cache_config.mamba_ssm_cache_dtype': 'float32',
+        'moe_config.backend': 'CUTLASS',
+    },
+    'nemotron_super_throughput': {
+        'kv_cache_config.mamba_ssm_cache_dtype': 'float16',
+        'kv_cache_config.mamba_ssm_stochastic_rounding': True,
+        'kv_cache_config.mamba_ssm_philox_rounds': 5,
+        'enable_attention_dp': True,
+        'cuda_graph_config.max_batch_size': 256,
+        'kv_cache_config.enable_block_reuse': False,
+        'enable_chunked_prefill': True,
+        'max_seq_len': 1048576,
+        'moe_config.backend': 'CUTLASS',
+    },
+    'noreuse': {
+        'kv_cache_config.enable_block_reuse': False,
+    },
+    'qwen36_fp4_streaming': {
+        'enable_chunked_prefill':
+        True,
+        'moe_config.backend':
+        'CUTEDSL',
+        'num_postprocess_workers':
+        4,
+        'nvfp4_gemm_config.allowed_backends':
+        ['marlin', 'cutlass', 'cublaslt', 'cuda_core'],
+        'stream_interval':
+        10,
+    },
+    'qwen38_flash_next_tep4': {
+        'speculative_config.decoding_type': 'MTP',
+        'speculative_config.max_draft_len': 3,
+        'enable_chunked_prefill': True,
+        'cuda_graph_config.max_batch_size': 128,
+        'moe_config.backend': 'TRTLLM',
+        'kv_cache_config.mamba_ssm_cache_dtype': 'bfloat16',
+        'kv_cache_config.dtype': 'fp8',
+        'kv_cache_config.enable_block_reuse': True,
+        'kv_cache_config.mamba_state_config.periodic_snapshot_interval': 256,
+        'max_seq_len': 9216,
+        'modeling_v2': 'require',
+        'prefill_capture_num_tokens': [512, 1024, 2048, 4096, 8192],
+        'prefill_cuda_graph_backend': 'breakable',
+    },
+    'qwen38_flash_next_nvfp4_tep4': {
+        'sparse_attention_config.algorithm': 'qsa',
+        'speculative_config.decoding_type': 'MTP',
+        'speculative_config.max_draft_len': 3,
+        'sparse_attention_config.index_share_for_mtp_iteration': True,
+        'enable_attention_dp': False,
+        'enable_chunked_prefill': False,
+        'cuda_graph_config.enable_padding': True,
+        'cuda_graph_config.max_batch_size': 128,
+        'moe_config.backend': 'TRTLLM',
+        'kv_cache_config.mamba_ssm_cache_dtype': 'bfloat16',
+        'kv_cache_config.enable_block_reuse': False,
+        'kv_cache_config.free_gpu_memory_fraction': 0.6,
+        'max_seq_len': 16384,
+        'modeling_v2': 'require',
+    },
+    'qwen38_max_mtp': {
+        'speculative_config.decoding_type': 'MTP',
+        'speculative_config.max_draft_len': 3,
+        'kv_cache_config.mamba_ssm_cache_dtype': 'bfloat16',
+        'moe_config.backend': 'TRTLLM',
+        'cuda_graph_config.max_batch_size': 32,
+        'max_seq_len': 8192,
+    },
+    'qwen3_235b_eagle3': {
+        'enable_autotuner': False,
+        'speculative_config': {
+            'speculative_model_dir':
+            '${LLM_MODELS_ROOT}/Qwen3/qwen3-235B-eagle3',
+            'decoding_type': 'Eagle',
+            'max_draft_len': 3,
+        },
+    },
+    'reuse': {
+        'kv_cache_config.enable_block_reuse': True,
+        'kv_cache_config.mamba_state_config.periodic_snapshot_interval': 8192,
+    },
+    'super_mamba': {
+        'kv_cache_config.mamba_ssm_cache_dtype': 'float16',
+        'kv_cache_config.mamba_ssm_stochastic_rounding': True,
+        'kv_cache_config.mamba_ssm_philox_rounds': 5,
+        'enable_chunked_prefill': True,
+        'moe_config.backend': 'CUTLASS',
+    },
+    'super_streaming': {
+        'kv_cache_config.mamba_ssm_cache_dtype': 'float16',
+        'kv_cache_config.mamba_ssm_stochastic_rounding': True,
+        'kv_cache_config.mamba_ssm_philox_rounds': 5,
+        'enable_chunked_prefill': True,
+        'cuda_graph_config.max_batch_size': 8,
+        'max_seq_len': 1048576,
+        'moe_config.backend': 'CUTLASS',
+    },
+    'v41_flash_dep4': {
+        'allreduce_strategy': 'NCCL',
+        'custom_tokenizer': 'deepseek_v41',
+        'enable_attention_dp': True,
+        'enable_chunked_prefill': True,
+        'max_seq_len': 9344,
+        'kv_cache_config.dtype': 'fp8',
+        'kv_cache_config.enable_block_reuse': False,
+        'moe_config.backend': 'TRTLLM',
+        'sparse_attention_config.algorithm': 'csa2',
+        'cuda_graph_config.batch_sizes': [1, 2, 4, 8, 16, 32],
+        'enable_iter_perf_stats': True,
+        'gpus_per_node': 4,
+        'kv_cache_config.enable_swa_scratch_reuse': False,
+        'kv_cache_config.max_tokens': 262144,
+    },
+    'v4_pro_dspark': {
+        'custom_tokenizer': 'deepseek_v4',
+        'disable_overlap_scheduler': True,
+        'enable_attention_dp': True,
+        'enable_chunked_prefill': False,
+        'kv_cache_config.enable_block_reuse': False,
+        'max_seq_len': 10240,
+        'speculative_config': {
+            'decoding_type': 'DSpark',
+            'max_draft_len': 5,
+            'speculative_model': '${LLM_MODELS_ROOT}/DeepSeek-V4-Pro-DSpark',
+        },
+    },
+    'v4_pro_dspark3': {
+        'custom_tokenizer': 'deepseek_v4',
+        'disable_overlap_scheduler': True,
+        'enable_attention_dp': True,
+        'enable_chunked_prefill': False,
+        'kv_cache_config.enable_block_reuse': False,
+        'max_seq_len': 10240,
+        'enable_lm_head_tp_in_adp': True,
+        'kv_cache_config.dtype': 'fp8',
+        'moe_config.use_low_precision_moe_combine': True,
+        'speculative_config': {
+            'decoding_type': 'DSpark',
+            'max_draft_len': 3,
+            'block_size': 3,
+            'speculative_model':
+            '${LLM_MODELS_ROOT}/DeepSeek-V4-Pro-nvfp4-DSpark',
+        },
+    },
+}
+
+# Short field names used by existing test IDs.
+_FIELD_ALIASES = {
+    'block_size':
+    'speculative_config.block_size',
+    'decoding_type':
+    'speculative_config.decoding_type',
+    'max_draft_len':
+    'speculative_config.max_draft_len',
+    'num_nextn_predict_layers':
+    'speculative_config.num_nextn_predict_layers',
+    'periodic_snapshot_interval':
+    'kv_cache_config.mamba_state_config.periodic_snapshot_interval',
+}
+
+
+def _update_field(config: dict, field: str, value) -> None:
+    *parents, key = field.split('.')
+    update = {key: value}
+    for parent in reversed(parents):
+        update = {parent: update}
+    recursive_update(config, update)
+
+
+def get_perf_config_preset(selection: str) -> dict:
+    """Load the selected recipe and apply explicit field overrides to its values."""
+    overrides = selection.split(',')
+    config = {}
+    if '=' not in overrides[0]:
+        name = overrides.pop(0)
+        if name.endswith('.yaml') and Path(name).name == name:
+            try:
+                config = copy.deepcopy(
+                    _read_yaml(f'examples/configs/curated/{name}'))
+            except FileNotFoundError as exc:
+                raise ValueError(f"Unknown curated config {name!r}") from exc
+        elif name in _PERF_PRESETS:
+            fields = _PERF_PRESETS[name].copy()
+            if sm_overrides := fields.pop('_sm_overrides', None):
+                fields.update(sm_overrides.get(get_sm_version(), {}))
+            for field, value in fields.items():
+                _update_field(config, field, copy.deepcopy(value))
+        else:
+            raise ValueError(f"Unknown performance preset {name!r}")
+
+    for override in overrides:
+        field, _, value = override.partition('=')
+        field = _FIELD_ALIASES.get(field, field)
+        if not value.strip() or not all(key.isidentifier()
+                                        for key in field.split('.')):
+            raise ValueError(f"Expected a dotted field=value in {override!r}")
+        if '/' in value:
+            raise ValueError(f"Use a YAML recipe for paths in {override!r}")
+        try:
+            parsed = yaml.safe_load(value)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Invalid YAML value in {override!r}") from exc
+        if parsed is not None and not isinstance(parsed,
+                                                 (bool, int, float, str)):
+            raise ValueError(f"Expected a YAML scalar in {override!r}")
+
+        _update_field(config, field, parsed)
+    return config
+
+
 def get_model_yaml_config(model_label: str,
-                          lora_dirs: list[str] = None) -> dict:
-    """
-        Return the yaml config corresponding to the model label.
-        Args:
-            model_label: model label from self._config.to_string()
-        Returns:
-            dict: yaml config
-        """
-    base_config = {
-        'print_iter_log': True,
-        'cuda_graph_config': {
-            'enable_padding': True,
-        },
-    }
-    if 'kv_cache_dtype' in model_label:
-        base_config.update({
-            'kv_cache_dtype':
-            model_label.split('kv_cache_dtype:')[1].split('-')[0]
-        })
+                          lora_dirs: list[str] | None = None) -> dict:
+    """Build the benchmark YAML config for a PerfTestConfig.to_string() label."""
+    config = {'print_iter_log': True}
+    model_label, has_cfg, presets = model_label.partition('-cfg:')
+    # Throughput supplies its own padded graph config unless YAML overrides it.
+    if '-bench-pytorch' not in model_label:
+        config['cuda_graph_config'] = {'enable_padding': True}
 
-    # Pattern-based configurations for models matching specific substrings
-    # This allows for flexible configuration of models based on naming patterns
-    pattern_configs = [
-        # DeepSeek R1 models with MTP speculative decoding
-        {
-            'patterns': [
-                'deepseek_r1-bench-pytorch-float16-maxbs:1-maxnt:8192-input_output_len:1000,2000-reqs:10-ep:4-gpus:8',
-                'deepseek_r1_nvfp4-bench-pytorch-float16-maxbs:1-maxnt:8192-input_output_len:1000,2000-reqs:10-ep:4-tp:8-gpus:8'
-            ],
-            'config': {
-                'enable_attention_dp': True,
-                'cuda_graph_config': {},
-                'speculative_config': {
-                    'decoding_type': 'MTP',
-                    'num_nextn_predict_layers': 3
-                }
-            }
-        },
-        # DeepSeek R1 models with large batch sizes and cuda graph padding
-        {
-            'patterns': [
-                'deepseek_r1_fp8-bench-pytorch-float16-maxbs:384-maxnt:1536-input_output_len:1000,2000-reqs:49152-con:3072-ep:8-gpus:8',
-                'deepseek_r1_nvfp4-bench-pytorch-float16-maxbs:384-maxnt:1536-input_output_len:1000,2000-reqs:49152-con:3072-ep:8-gpus:8'
-            ],
-            'config': {
-                'enable_attention_dp': True,
-                'cuda_graph_config': {
-                    'enable_padding': True,
-                    'batch_sizes': [1, 2, 4, 8, 16, 32, 64, 128, 256, 384]
-                }
-            }
-        },
-        # DeepSeek R1 model with specific batch size 128
-        {
-            'patterns':
-            'deepseek_r1_fp8-bench-pytorch-float16-maxbs:128-maxnt:1127-input_output_len:1000,2000-reqs:5120-con:1024-ep:8-gpus:8',
-            'config': {
-                'enable_attention_dp': True,
-                'cuda_graph_config': {
-                    'batch_sizes': [128]
-                }
-            }
-        },
-        # Deepseek_v3_lite_cases
-        {
-            'patterns':
-            'deepseek_v3_lite_nvfp4-bench-pytorch-streaming-float4-maxbs:2048-maxnt:8192-input_output_len:256,256-reqs:200',
-            'config': {
-                'print_iter_log': True,
-                'cuda_graph_config': {
-                    'enable_padding': True,
-                    'batch_sizes': [1, 512, 1024, 2048]
-                }
-            }
-        },
-        # Deepseek default cases
-        {
-            'patterns': 'deepseek_r1',
-            'config': {
-                'enable_attention_dp': True,
-            }
-        },
-        # Llama Nemotron models with attention_dp disabled to prevent hangs
-        {
-            'patterns': [
-                'llama_v3.1_nemotron_ultra_253b_fp8-bench-pytorch-float8',
-                'llama_v3.3_nemotron_super_49b_fp8-bench-pytorch-float8',
-                'llama_v3.3_nemotron_super_49b-bench-pytorch-bfloat16'
-            ],
-            'config': {
-                # True causes hang, needs model-specific fix.
-                'enable_attention_dp': False,
-            }
-        },
-        # Qwen3 models with fp4 quantization on B200 and fp8 quantization on H200/H20
-        {
-            'patterns': [
-                'qwen3_235b_a22b_fp4-bench-pytorch-float4-maxbs:512-maxnt:2048-input_output_len:1000,2000-con:512-ep:4-gpus:4',
-                'qwen3_235b_a22b_fp8-bench-pytorch-float8-maxbs:512-maxnt:2048-input_output_len:1000,2000-con:256-ep:8-gpus:8'
-            ],
-            'config': {
-                'enable_attention_dp': True,
-            }
-        },
-        # Qwen3 models with fp4 quantization on B200 with moe backend equal to TRTLLM
-        {
-            'patterns': [
-                'qwen3_235b_a22b_fp4-bench-pytorch-float4-maxbs:512-maxnt:2048-input_output_len:1000,2000-con:8-ep:8-gpus:8',
-            ],
-            'config': {
-                'enable_attention_dp': False,
-                'moe_config': {
-                    'backend': 'TRTLLM'
-                }
-            }
-        },
-        # Llama-v3.3 models with fp8 quantization
-        {
-            'patterns': [
-                'llama_v3.3_70b_instruct_fp8-bench-pytorch-float8-maxbs:512-maxnt:2048-input_output_len:500,2000-gpus:4',
-                'llama_v3.3_70b_instruct_fp8-bench-pytorch-float8-maxbs:512-maxnt:2048-input_output_len:1000,1000-gpus:4',
-                'llama_v3.3_70b_instruct_fp8-bench-pytorch-float8-maxbs:512-maxnt:2048-input_output_len:2000,500-gpus:4',
-                'llama_v3.3_70b_instruct_fp8-bench-pytorch-float8-maxbs:512-maxnt:2048-input_output_len:128,128-gpus:4',
-                'llama_v3.3_70b_instruct_fp8-bench-pytorch-bfloat16-maxbs:512-maxnt:2048-input_output_len:512,32-gpus:4',
-                'llama_v3.1_405b_instruct_fp4',
-                'llama_v4_scout_17b_16e_instruct_fp4',
-                'llama_v4_maverick_17b_128e_instruct_fp8'
-            ],
-            'config': {
-                'use_cuda_graph':
-                True,
-                'cuda_graph_padding_enabled':
-                True,
-                'cuda_graph_batch_sizes': [
-                    1, 2, 4, 8, 16, 32, 64, 128, 256, 384, 512, 1024, 2048,
-                    4096, 8192
-                ]
-            }
-        }
-    ]
+    if has_cfg:
+        for preset in presets.split('+'):
+            recursive_update(config, get_perf_config_preset(preset))
 
-    # Apply pattern-based configurations on top of base config
-    for pattern_config in pattern_configs:
-        patterns = pattern_config['patterns']
-        if isinstance(patterns, str):
-            patterns = [patterns]
-        for pattern in patterns:
-            if pattern in model_label.lower():
-                recursive_update(base_config, pattern_config['config'])
-                break  # Stop checking other patterns for this config once we find a match
+    spec = config.get('speculative_config') or {}
+    for key in ('speculative_model', 'speculative_model_dir'):
+        checkpoint = spec.get(key)
+        if isinstance(checkpoint,
+                      str) and checkpoint.startswith('${LLM_MODELS_ROOT}/'):
+            spec[key] = str(
+                Path(llm_models_root()) /
+                checkpoint.removeprefix('${LLM_MODELS_ROOT}/'))
 
-    # lora-specific change for pytorch
-    if 'pytorch' in model_label and 'loras' in model_label:
-        lora_config = {
-            'lora_config': {
+    for option in model_label.split('-'):
+        field, _, value = option.partition(':')
+        if field == 'loras' and 'pytorch' in model_label:
+            count = max(1, int(value))
+            config['lora_config'] = {
                 'lora_dir': lora_dirs if lora_dirs is not None else [],
-                'max_lora_rank': 64
+                'max_loras': count,
+                'max_cpu_loras': count,
             }
-        }
-        if 'phi_4_multimodal_instruct' in model_label:
-            lora_config['lora_config']['lora_target_modules'] = [
-                "attn_qkv", "attn_dense", "mlp_h_to_4h", "mlp_4h_to_h"
-            ]
-            lora_config['lora_config']['trtllm_modules_to_hf_modules'] = {
-                "attn_qkv": "qkv_proj",
-                "attn_dense": "o_proj",
-                "mlp_h_to_4h": "gate_up_proj",
-                "mlp_4h_to_h": "down_proj"
-            }
-            lora_config['lora_config']['max_lora_rank'] = 64
-        base_config.update(lora_config)
-
-    kv_cache_config = base_config.get('kv_cache_config', KvCacheConfig())
-    if 'kv_cache_dtype' in base_config:
-        kv_cache_config.dtype = base_config.pop('kv_cache_dtype', 'auto')
-        base_config.update({'kv_cache_config': kv_cache_config})
-
-    return base_config
+        elif field == 'kv_cache_dtype':
+            config.setdefault('kv_cache_config', {})['dtype'] = value
+    return config

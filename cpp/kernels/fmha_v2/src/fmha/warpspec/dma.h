@@ -1,13 +1,18 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2011-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: NVIDIA TensorRT Source Code License Agreement
+ * SPDX-FileCopyrightText: Copyright (c) 2011-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
  *
- * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
- * property and proprietary rights in and to this material, related
- * documentation and any modifications thereto. Any use, reproduction,
- * disclosure or distribution of this material and related documentation
- * without an express license agreement from NVIDIA CORPORATION or
- * its affiliates is strictly prohibited.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
 
 #pragma once
@@ -38,126 +43,69 @@ struct DMA
     using Circular_buffer_v_scratch_writer = typename Kernel_traits::Circular_buffer_v_scratch_writer;
 
     // The step size of Q loop.
-    enum
-    {
-        STEP_Q = Kernel_traits::STEP_Q
-    };
+    static constexpr int STEP_Q = Kernel_traits::STEP_Q;
 
     // The step size of KV loop.
-    enum
-    {
-        STEP_KV = Kernel_traits::STEP_KV
-    };
+    static constexpr int STEP_KV = Kernel_traits::STEP_KV;
 
     // The tile size of Q.
-    enum
-    {
-        TILE_SIZE_Q = STEP_Q * Kernel_traits::D
-    };
+    static constexpr int TILE_SIZE_Q = STEP_Q * Kernel_traits::D;
 
     // The tile size of Q after head_dimension split.
-    enum
-    {
-        TILE_SIZE_Q_PER_D_GROUP = STEP_Q * Kernel_traits::D_PER_GROUP
-    };
+    static constexpr int TILE_SIZE_Q_PER_D_GROUP = STEP_Q * Kernel_traits::D_PER_GROUP;
 
     // The tile size of K.
-    enum
-    {
-        TILE_SIZE_K = STEP_KV * Kernel_traits::D
-    };
+    static constexpr int TILE_SIZE_K = STEP_KV * Kernel_traits::D;
 
     // The tile size of K after head_dimension split.
-    enum
-    {
-        TILE_SIZE_K_PER_D_GROUP = STEP_KV * Kernel_traits::D_PER_GROUP
-    };
+    static constexpr int TILE_SIZE_K_PER_D_GROUP = STEP_KV * Kernel_traits::D_PER_GROUP;
 
     // The tile size of V.
-    enum
-    {
-        TILE_SIZE_V = STEP_KV * Kernel_traits::DV
-    };
+    static constexpr int TILE_SIZE_V = STEP_KV * Kernel_traits::DV;
 
     // The tile size of V after head_dimension split.
-    enum
-    {
-        TILE_SIZE_V_PER_D_GROUP = TILE_SIZE_K_PER_D_GROUP
-    };
+    static constexpr int TILE_SIZE_V_PER_D_GROUP = TILE_SIZE_K_PER_D_GROUP;
 
     // Whether apply causal mask or not.
-    enum
-    {
-        CAUSAL_MASK = Kernel_traits::CAUSAL_MASK
-    };
+    static constexpr int CAUSAL_MASK = Kernel_traits::CAUSAL_MASK;
 
     // Whether use custom mask input or not.
-    enum
-    {
-        USE_CUSTOM_MASK = Kernel_traits::USE_CUSTOM_MASK
-    };
+    static constexpr int USE_CUSTOM_MASK = Kernel_traits::USE_CUSTOM_MASK;
 
     // Whether we skip those masked tiles when causal mask is enabled ?
-    enum
-    {
-        SKIP_CAUSAL_MASK_TILES = CAUSAL_MASK && !USE_CUSTOM_MASK
-    };
+    static constexpr int SKIP_CAUSAL_MASK_TILES = CAUSAL_MASK && !USE_CUSTOM_MASK;
 
     // Whether we attend to the specific sliding window or chunk ?
-    enum
-    {
-        SLIDING_OR_CHUNKED_ATTENTION = Kernel_traits::SLIDING_OR_CHUNKED_ATTENTION
-    };
+    static constexpr int SLIDING_OR_CHUNKED_ATTENTION = Kernel_traits::SLIDING_OR_CHUNKED_ATTENTION;
+
+    // Whether use the bidirectional sliding window attention or not.
+    static constexpr int BIDIRECTIONAL_SLIDING_WINDOW_ATTENTION = Kernel_traits::BIDIRECTIONAL_SLIDING_WINDOW_ATTENTION;
 
     // Is heads interleaved ?
-    enum
-    {
-        HEADS_INTERLEAVED = Kernel_traits::HEADS_INTERLEAVED
-    };
+    static constexpr int HEADS_INTERLEAVED = Kernel_traits::HEADS_INTERLEAVED;
 
     // Named barrier for inter-warpgroup sync
-    enum
-    {
-        SYNC_BARRIER = Kernel_traits::DMA_SYNC_BARRIER_ID
-    };
+    static constexpr int SYNC_BARRIER = Kernel_traits::DMA_SYNC_BARRIER_ID;
 
     // The number of compute groups (currently fixed at 2).
-    enum
-    {
-        NUM_COMPUTE_GROUPS = Kernel_traits::NUM_COMPUTE_GROUPS
-    };
+    static constexpr int NUM_COMPUTE_GROUPS = Kernel_traits::NUM_COMPUTE_GROUPS;
 
     // The tile scheduling mode: static (0), dynamic (1)
-    enum
-    {
-        SCHEDULING_MODE = Kernel_traits::SCHEDULING_MODE
-    };
+    static constexpr int SCHEDULING_MODE = Kernel_traits::SCHEDULING_MODE;
 
     // Whether read from paged kv buffers or not.
-    enum
-    {
-        PAGED_KV_INPUT = Kernel_traits::PAGED_KV_INPUT
-    };
+    static constexpr int PAGED_KV_INPUT = Kernel_traits::PAGED_KV_INPUT;
 
     // Whether the dma group transposes the v tile explicitly.
-    enum
-    {
-        DMA_GROUP_TRANSPOSE_V = Kernel_traits::DMA_GROUP_TRANSPOSE_V
-    };
+    static constexpr int DMA_GROUP_TRANSPOSE_V = Kernel_traits::DMA_GROUP_TRANSPOSE_V;
 
     // How many threads get involved in the dma group.
-    enum
-    {
-        NUM_THREADS_IN_DMA_GROUP = Kernel_traits::NUM_THREADS_IN_DMA_GROUP
-    };
+    static constexpr int NUM_THREADS_IN_DMA_GROUP = Kernel_traits::NUM_THREADS_IN_DMA_GROUP;
 
     // Transpose V
     // K is the sequence length dimension (128 for GMMA). The unroll factor is decided according to
     // empirical evidence so as to avoid register spill.
-    enum
-    {
-        K_ = STEP_KV % 128 == 0 ? 128 : 64
-    };
+    static constexpr int K_ = STEP_KV % 128 == 0 ? 128 : 64;
 
     static_assert(STEP_KV % K_ == 0);
     using Transposer = Transposer<typename Kernel_traits::Traits_o, typename Kernel_traits::Cta_tile_o, K_,
@@ -196,11 +144,27 @@ struct DMA
             // Skip initial kv tiles due to sliding_window_size
             if (SLIDING_OR_CHUNKED_ATTENTION)
             {
-                // The kv_offset_start.
-                int kv_offset_start = is_chunked_attention
-                    ? ((q_step_offset >> params.log2_chunked_attention_size) << params.log2_chunked_attention_size)
-                    : max(0, q_step_offset - params.sliding_window_size);
-                kv_idx_start = kv_offset_start / STEP_KV;
+                if constexpr (BIDIRECTIONAL_SLIDING_WINDOW_ATTENTION)
+                {
+                    int kv_offset_start = max(0, q_step_offset - params.sliding_window_size / 2);
+                    int kv_offset_end = min(kv_steps * STEP_KV - 1, q_step_end + params.sliding_window_size / 2);
+
+                    // We do floor division plus 1 to get the correct kv_idx_end, this is because kv_idx_end is
+                    // exclusive
+                    kv_idx_start = kv_offset_start / STEP_KV;
+                    kv_idx_end = kv_offset_end / STEP_KV + 1;
+                }
+                else if (is_chunked_attention)
+                {
+                    int kv_offset_start
+                        = ((q_step_offset >> params.log2_chunked_attention_size) << params.log2_chunked_attention_size);
+                    kv_idx_start = kv_offset_start / STEP_KV;
+                }
+                else
+                {
+                    int kv_offset_start = max(0, q_step_offset + 1 - params.sliding_window_size);
+                    kv_idx_start = kv_offset_start / STEP_KV;
+                }
             }
 
             // Early stop when causal mask is enabled.
@@ -388,51 +352,6 @@ struct DMA
                 elect_one_, {-1, -1, -1, -1, -1, -1, -1, -1});
         }
 
-        // Calculate the start tile idx.
-        inline __device__ int remap_kv_tile_idx(
-            int kv_tile_idx, int num_kv_cache_tiles, int past_kv_length, int sliding_window_size)
-        {
-
-            // The remapped kv tile idx.
-            int remapped_kv_tile_idx = kv_tile_idx;
-            // This will be removed later as the remapping will be handled by the kvCacheManger in TRTLLM.
-#ifdef GENERATE_CUBIN
-            // Sliding window attention + chunked context needs special handling.
-            if constexpr (SLIDING_OR_CHUNKED_ATTENTION)
-            {
-                // For chunked context (i.e. separate q and kv layout), the kv cache might be
-                // overwritten after last chunk is processed.
-                // To deal with this issue, the new tokens' kv will be appended to the kv cache first,
-                // and overwrite the kv cache after FMHA is done.
-                // The kv input layout is like: [cyclic kv cache] + [new tokens' kv].
-                // There are two possible cases:
-                // 1. The kv cache hasn't been overwritten while processing previous chunks, so we can
-                //    take it normally, where we have full kv cache.
-                // 2. The kv cache has been overwritten while processing previous chunks. we need to
-                //    mask out the tokens in the kv cache based on the sliding window size. It needs
-                //    to track the last kv cache token's position in a circular way.
-
-                // Remap the kv tile index when kv cache has been overwritten in a circular way.
-                if (past_kv_length > sliding_window_size)
-                {
-                    // Map the kv tile index to the new tokens' kv.
-                    if (kv_tile_idx * STEP_KV >= past_kv_length)
-                    {
-                        remapped_kv_tile_idx
-                            = num_kv_cache_tiles + int((kv_tile_idx * STEP_KV - past_kv_length) / STEP_KV);
-                    }
-                    else
-                    {
-                        // Map the kv tile index to the cyclic kv cache.
-                        remapped_kv_tile_idx = kv_tile_idx % num_kv_cache_tiles;
-                    }
-                }
-            }
-#endif
-            // Return the remapped kv tile idx.
-            return remapped_kv_tile_idx;
-        }
-
         // Support contiguous Q + contiguous/paged KV separate cache.
         inline __device__ void run_separate_q_and_kv(
             bert::Fused_multihead_attention_params_v2 const& params, Shared* shared)
@@ -545,7 +464,7 @@ struct DMA
                 int const num_valid_kv_blocks = (actual_kv_seqlen + params.paged_kv_cache.mTokensPerBlock - 1)
                     >> params.paged_kv_cache.mTokensPerBlockLog2;
 
-                for (int q_step_idx = 0; q_step_idx < q_steps; q_step_idx += 2)
+                for (int q_step_idx = 0; q_step_idx < q_steps && actual_kv_seqlen > 0; q_step_idx += 2)
                 {
                     load_q(bidh, q_step_idx * STEP_Q + local_q_tile_offset, desc_q, shared->smem_q[0], cbw0);
                     load_q(bidh, (q_step_idx + 1) * STEP_Q + local_q_tile_offset, desc_q, shared->smem_q[1], cbw1);
@@ -560,24 +479,20 @@ struct DMA
                     // Iterate over the kv tiles for this q step.
                     for (int kv_step_idx = kv_idx_start; kv_step_idx < kv_idx_end; kv_step_idx++)
                     {
-                        // Remap the kv tile idx if sliding window attention is enabled.
-                        // Sliding_window_size should be multiple of STEP_KV.
-                        int remapped_kv_step_idx = remap_kv_tile_idx(kv_step_idx, params.sliding_window_size / STEP_KV,
-                            past_kv_length, params.sliding_window_size);
                         // The barrier id.
                         int bar_id;
                         // Load paged kv input.
                         if constexpr (PAGED_KV_INPUT)
                         {
-                            bar_id = load_paged_kv(bidh_kv, remapped_kv_step_idx * STEP_KV, num_valid_kv_blocks,
+                            bar_id = load_paged_kv(bidh_kv, kv_step_idx * STEP_KV, num_valid_kv_blocks,
                                 params.paged_kv_cache.mTokensPerBlockLog2, params.blocks_per_tma_load,
                                 params.blocks_per_tma_load_log2, params.paged_kv_cache.mMaxBlocksPerSeq,
                                 paged_block_offsets, desc_k, desc_v, shared, cbw_k, cbw_v, cbw_v_scratch);
                         }
                         else
                         {
-                            bar_id = load_kv(bidh_kv, remapped_kv_step_idx * STEP_KV, desc_k, desc_v, shared, cbw_k,
-                                cbw_v, cbw_v_scratch);
+                            bar_id = load_kv(
+                                bidh_kv, kv_step_idx * STEP_KV, desc_k, desc_v, shared, cbw_k, cbw_v, cbw_v_scratch);
                         }
 
                         // Opportunistically hide headinfo in the shadow of UTMALDGs of the QKV tensor
@@ -642,7 +557,7 @@ struct DMA
                                                                                                                        \
     int v_barrier_id;                                                                                                  \
     void* v_barrier_ptr;                                                                                               \
-    typename Kernel_traits::Element_data_type* v_smem;                                                                 \
+    typename Kernel_traits::Element_data_type_o* v_smem;                                                               \
                                                                                                                        \
     if constexpr (DMA_GROUP_TRANSPOSE_V)                                                                               \
     {                                                                                                                  \
@@ -804,7 +719,7 @@ struct DMA
             for (int kgroup_idx = 0; kgroup_idx < Kernel_traits::BMM2_K_GROUPS; kgroup_idx++)
             {
 #pragma unroll
-                for (int dgroup_idx = 0; dgroup_idx < Kernel_traits::D_GROUPS; dgroup_idx++)
+                for (int dgroup_idx = 0; dgroup_idx < Kernel_traits::DV_GROUPS; dgroup_idx++)
                 {
                     // Src smem block is k first then d
                     uint32_t src_offset = (kgroup_idx * Kernel_traits::BMM2_K_PER_GROUP * Kernel_traits::D_PER_GROUP
@@ -813,7 +728,7 @@ struct DMA
 
                     // Dst smem block is d first then k
                     uint32_t dst_offset = (dgroup_idx * Kernel_traits::BMM2_K_PER_GROUP * Kernel_traits::D_PER_GROUP
-                                              + kgroup_idx * Kernel_traits::BMM2_K_PER_GROUP * Kernel_traits::D)
+                                              + kgroup_idx * Kernel_traits::BMM2_K_PER_GROUP * Kernel_traits::DV)
                         * Kernel_traits::ELEMENT_BYTES;
 
                     transposer.template transpose_<false>(smem_v_src + src_offset, smem_v_dst + dst_offset);

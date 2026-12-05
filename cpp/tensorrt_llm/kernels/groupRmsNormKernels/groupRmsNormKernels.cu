@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "tensorrt_llm/common/config.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -21,9 +22,12 @@
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/memoryUtils.h"
 #include "tensorrt_llm/common/reduceKernelUtils.cuh"
+#include "tensorrt_llm/common/tllmDataType.h"
 #include "tensorrt_llm/kernels/groupRmsNormKernels/groupRmsNormKernels.h"
 
-namespace tensorrt_llm::kernels::group_rms_norm
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::group_rms_norm
 {
 // Helper function to calculate the number of warps to launch for GroupRMSNormBase
 template <typename DType, int n>
@@ -104,11 +108,13 @@ __global__ void GroupRMSNormBaseKernel(GroupRMSParams<n> params, int rounds)
         smem_input_mask[lane_idx] = 33;
         smem_warp_sum_sqs[lane_idx] = 0.0f;
     }
+    // Order warp 0's initialization before other warps write their slots of the same arrays below.
+    __syncthreads();
     float warp_acc = 0.0f;
     PackedType const* __restrict__ weight_ptr = nullptr;
 
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-    asm volatile("griddepcontrol.wait;");
+    cudaGridDependencySynchronize();
 #endif
 
     // Find which input current warp operates on
@@ -173,14 +179,6 @@ __global__ void GroupRMSNormBaseKernel(GroupRMSParams<n> params, int rounds)
     if (lane_idx == 0)
     {
         smem_warp_sum_sqs[warp_idx] = warp_sum;
-    }
-
-// Extra _syncwarp for sm < 900, needed to avoid race condition on smem_input_mask write.
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 900)
-    __syncwarp();
-#endif
-    if (lane_idx == 0)
-    {
         smem_input_mask[warp_idx] = input_idx;
     }
 
@@ -260,7 +258,7 @@ __global__ void GroupRMSNormBaseKernel(GroupRMSParams<n> params, int rounds)
     }
 
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-    asm volatile("griddepcontrol.launch_dependents;");
+    cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
 
@@ -279,10 +277,13 @@ __global__ void GroupRMSNormKernelLargeBatch(
 
     alignas(128) __shared__ float smem_rsqrts[n][32];
 
-    if (warp_idx < n)
+    // With a single warp, warp 0 initializes every row because it also reduces every input below.
+    for (uint32_t row = warp_idx; row < n; row += blockDim.y)
     {
-        smem_rsqrts[warp_idx][lane_idx] = 0.0f;
+        smem_rsqrts[row][lane_idx] = 0.0f;
     }
+    // Order the initialization before other warps write their partial sums to the same rows below.
+    __syncthreads();
 
     const uint32_t round_offset = warp_size * kPackedSize;
 
@@ -302,7 +303,7 @@ __global__ void GroupRMSNormKernelLargeBatch(
     bool process_input_1 = warp_idx < warp_size_1;
 
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-    asm volatile("griddepcontrol.wait;");
+    cudaGridDependencySynchronize();
 #endif
 
     // Get input pointers
@@ -439,6 +440,16 @@ __global__ void GroupRMSNormKernelLargeBatch(
         {
             smem_rsqrts[0][0] = rsqrtf(block_sum / input_dim_0 + params.eps);
         }
+
+        // Warp 1 does not exist when a single warp is launched, so warp 0 also reduces input 1.
+        if (blockDim.y == 1)
+        {
+            float block_sum_1 = tensorrt_llm::common::warpReduceSum(smem_rsqrts[1][lane_idx]);
+            if (lane_idx == 0)
+            {
+                smem_rsqrts[1][0] = rsqrtf(block_sum_1 / input_dim_1 + params.eps);
+            }
+        }
     }
     else if (warp_idx == 1)
     {
@@ -562,7 +573,7 @@ __global__ void GroupRMSNormKernelLargeBatch(
     }
 
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-    asm volatile("griddepcontrol.launch_dependents;");
+    cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
 
@@ -652,9 +663,9 @@ void GroupRMSNormBaseKernelLauncher(GroupRMSParams<n>& params)
 
     switch (params.dtype)
     {
-    case nvinfer1::DataType::kHALF: GROUP_RMS_NORM_DISPATCH(half); break;
-    case nvinfer1::DataType::kBF16: GROUP_RMS_NORM_DISPATCH(__nv_bfloat16); break;
-    case nvinfer1::DataType::kFLOAT: GROUP_RMS_NORM_DISPATCH(float); break;
+    case tensorrt_llm::DataType::kHALF: GROUP_RMS_NORM_DISPATCH(half); break;
+    case tensorrt_llm::DataType::kBF16: GROUP_RMS_NORM_DISPATCH(__nv_bfloat16); break;
+    case tensorrt_llm::DataType::kFLOAT: GROUP_RMS_NORM_DISPATCH(float); break;
     default: TLLM_CHECK_WITH_INFO(false, "Unsupported data type for GroupRMSNorm");
     }
 
@@ -747,9 +758,9 @@ void GroupRMSNormKernelLargeBatchLauncher(GroupRMSParams<n>& params)
 
     switch (params.dtype)
     {
-    case nvinfer1::DataType::kHALF: GROUP_RMS_NORM_LARGE_BATCH_DISPATCH(half); break;
-    case nvinfer1::DataType::kBF16: GROUP_RMS_NORM_LARGE_BATCH_DISPATCH(__nv_bfloat16); break;
-    case nvinfer1::DataType::kFLOAT: GROUP_RMS_NORM_LARGE_BATCH_DISPATCH(float); break;
+    case tensorrt_llm::DataType::kHALF: GROUP_RMS_NORM_LARGE_BATCH_DISPATCH(half); break;
+    case tensorrt_llm::DataType::kBF16: GROUP_RMS_NORM_LARGE_BATCH_DISPATCH(__nv_bfloat16); break;
+    case tensorrt_llm::DataType::kFLOAT: GROUP_RMS_NORM_LARGE_BATCH_DISPATCH(float); break;
     default: TLLM_CHECK_WITH_INFO(false, "Unsupported data type for GroupRMSNormV2");
     }
 
@@ -810,15 +821,15 @@ void GroupRMSNormKernelLauncherWithHeuristic(GroupRMSParams<n>& params)
         // Choose the appropriate DType
         switch (params.dtype)
         {
-        case nvinfer1::DataType::kHALF:
+        case tensorrt_llm::DataType::kHALF:
             base_warps = calculateNumWarpsBase<half, n>(params);
             large_batch_warps = calculateNumWarpsLargeBatch<half, n>(params).num_warps_to_launch;
             break;
-        case nvinfer1::DataType::kBF16:
+        case tensorrt_llm::DataType::kBF16:
             base_warps = calculateNumWarpsBase<__nv_bfloat16, n>(params);
             large_batch_warps = calculateNumWarpsLargeBatch<__nv_bfloat16, n>(params).num_warps_to_launch;
             break;
-        case nvinfer1::DataType::kFLOAT:
+        case tensorrt_llm::DataType::kFLOAT:
             base_warps = calculateNumWarpsBase<float, n>(params);
             large_batch_warps = calculateNumWarpsLargeBatch<float, n>(params).num_warps_to_launch;
             break;
@@ -876,4 +887,6 @@ void GroupRMSNormKernelLauncherWithHeuristic(GroupRMSParams<n>& params)
 INSTANTIATE_GROUP_RMS_NORM_WITH_HEURISTIC(1)
 INSTANTIATE_GROUP_RMS_NORM_WITH_HEURISTIC(2)
 
-} // namespace tensorrt_llm::kernels::group_rms_norm
+} // namespace kernels::group_rms_norm
+
+TRTLLM_NAMESPACE_END

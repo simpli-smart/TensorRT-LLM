@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,6 +19,23 @@ Miscellaneous utility code used by trt_test. Should contain all code that is agn
 import subprocess as sp
 
 _GPU_DEVICE_PRODUCT_NAME_MAPPING = {"A100-PCIE-80GB": "A100 80GB PCIe"}
+
+
+def get_device_subtype(device_product_name: str) -> str:
+    """
+    Get device subtype based on device product name.
+
+    Simply converts the cleaned device product name to a consistent format
+    by replacing spaces and hyphens with underscores.
+
+    Args:
+        device_product_name: Cleaned device product name from NVML
+
+    Returns:
+        Device subtype string with consistent formatting
+    """
+    # Convert device name to consistent subtype format (replace spaces and hyphens with underscores)
+    return device_product_name.replace(" ", "_").replace("-", "_")
 
 
 def clean_device_product_name(device_product_name):
@@ -43,7 +60,7 @@ def check_output(command: list) -> str:
     """
     Executes a command and returns its output.
     """
-    result = sp.run(command, stdout=sp.PIPE, stderr=sp.PIPE)
+    result = sp.run(command, stdout=sp.PIPE, stderr=sp.PIPE, timeout=60)
     if result.returncode != 0:
         raise sp.CalledProcessError(result.returncode,
                                     command,

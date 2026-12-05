@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,21 +15,33 @@
 """
 TensorRT LLM perf tests
 """
+
+# Serve a lazy import of allowed_configs inside the function body of
+# import_allowed_perf_config() below.
+__extra_import_path__ = ["."]
+
+import json
 import os
 import re
 import shutil
-import sys
-from typing import Dict, List, NamedTuple
+from typing import Dict, List, NamedTuple, Optional
 
 import pytest
-from defs.common import convert_weights, get_cpp_benchmark, quantize_data
+import yaml
 from defs.trt_test_alternative import (is_linux, is_windows, print_info,
                                        print_warning)
 
-from ..conftest import get_llm_root, llm_models_root, trt_environment
-from .pytorch_model_config import get_model_yaml_config
+from tensorrt_llm.llmapi.mpi_session import get_mpi_world_size
+
+from ..conftest import get_device_count, get_gpu_device_list, llm_models_root
+from ._model_paths import HF_MODEL_PATH, LORA_MODEL_PATH, MODEL_PATH_DICT
+from .pytorch_model_config import get_model_yaml_config, get_perf_config_preset
+from .sampler_options_config import get_sampler_options_config
 from .utils import (AbstractPerfScriptTestClass, PerfBenchScriptTestCmds,
-                    PerfMetricType, PerfScriptTestCmds, generate_test_nodes)
+                    PerfMetricType, PerfServeScriptTestCmds,
+                    generate_test_nodes)
+from .warmup_pass import (WarmupPass, build_warmup_pass_cmd, one_wave_requests,
+                          warmup_pass_enabled)
 
 if not hasattr(re, "Pattern"):
     re.Pattern = type(re.compile(""))
@@ -37,150 +49,154 @@ if not hasattr(re, "Pattern"):
 ALLOWED_CONFIGS_CACHE = None  # Cache to avoid modifying sys.path many times.
 MAP_BY_SOCKET = None
 
-# Model PATH of local dir synced from internal LLM models repo
-MODEL_PATH_DICT = {
-    "llama_v2_7b": "llama-models-v2/llama-v2-7b-hf",  # not safetensors repo
-    "llama_v2_13b": "llama-models-v2/llama-v2-13b-hf",  # not safetensors repo
-    "llama_v2_70b": "llama-models-v2/llama-v2-70b-hf",  # not safetensors repo
-    "llama_v3.1_8b": "llama-3.1-model/Meta-Llama-3.1-8B",
-    "llama_v3.1_8b_instruct": "llama-3.1-model/Llama-3.1-8B-Instruct",
-    "llama_v3.1_8b_instruct_fp8": "llama-3.1-model/Llama-3.1-8B-Instruct-FP8",
-    "llama_v3.1_8b_instruct_fp4":
-    "modelopt-hf-model-hub/Llama-3.1-8B-Instruct-fp4",
-    "llama_v3.1_70b": "llama-3.1-model/Meta-Llama-3.1-70B",
-    "llama_v3.3_70b_instruct": "llama-3.3-models/Llama-3.3-70B-Instruct",
-    "llama_v3.1_70b_instruct_fp8": "llama-3.1-model/Llama-3.1-70B-Instruct-FP8",
-    "llama_v3.3_70b_instruct_fp8":
-    "modelopt-hf-model-hub/Llama-3.3-70B-Instruct-fp8",
-    "llama_v3.3_70b_instruct_fp4":
-    "modelopt-hf-model-hub/Llama-3.3-70B-Instruct-fp4",
-    "llama_v3.3_70b_instruct": "llama-3.3-models/Llama-3.3-70B-Instruct",
-    "llama_v3.1_405b_instruct_fp8":
-    "llama-3.1-model/Llama-3.1-405B-Instruct-FP8",
-    "llama_v3.1_405b_instruct_fp4":
-    "modelopt-hf-model-hub/Llama-3.1-405B-Instruct-fp4",
-    "llama_v3.1_70b_instruct": "llama-3.1-model/Meta-Llama-3.1-70B-Instruct",
-    "llama_v3.2_1b": "llama-3.2-models/Llama-3.2-1B",
-    "llama_v3.1_nemotron_nano_8b": "Llama-3.1-Nemotron-Nano-8B-v1",
-    "llama_v3.1_nemotron_nano_8b_fp8": "Llama-3.1-Nemotron-Nano-8B-v1-FP8",
-    "llama_v3.3_nemotron_super_49b":
-    "nemotron-nas/Llama-3_3-Nemotron-Super-49B-v1",
-    "llama_v3.3_nemotron_super_49b_fp8":
-    "nemotron-nas/Llama-3_3-Nemotron-Super-49B-v1-FP8",
-    "llama_v3.1_nemotron_ultra_253b":
-    "nemotron-nas/Llama-3_1-Nemotron-Ultra-253B-v1",
-    "llama_v3.1_nemotron_ultra_253b_fp8":
-    "nemotron-nas/Llama-3_1-Nemotron-Ultra-253B-v1-FP8",
-    "llama_v4_scout_17b_16e_instruct":
-    "llama4-models/Llama-4-Scout-17B-16E-Instruct",
-    "llama_v4_scout_17b_16e_instruct_fp8":
-    "llama4-models/Llama-4-Scout-17B-16E-Instruct-FP8",
-    "llama_v4_scout_17b_16e_instruct_fp4":
-    "llama4-models/Llama-4-Scout-17B-16E-Instruct-FP4",
-    "llama_v4_maverick_17b_128e_instruct":
-    "llama4-models/Llama-4-Maverick-17B-128E-Instruct",
-    "llama_v4_maverick_17b_128e_instruct_fp8":
-    "llama4-models/nvidia/Llama-4-Maverick-17B-128E-Instruct-FP8",
-    "mixtral_8x7b_v0.1": "Mixtral-8x7B-v0.1",
-    "mixtral_8x7b_v0.1_instruct": "Mixtral-8x7B-Instruct-v0.1",
-    "mixtral_8x7b_v0.1_instruct_fp8": "Mixtral-8x7B-Instruct-v0.1-fp8",
-    "mixtral_8x7b_v0.1_instruct_fp4":
-    "modelopt-hf-model-hub/Mixtral-8x7B-Instruct-v0.1-fp4",
-    "mistral_nemo_12b_base": "Mistral-Nemo-Base-2407",
-    "deepseek_r1_distill_qwen_32b": "DeepSeek-R1/DeepSeek-R1-Distill-Qwen-32B",
-    "mixtral_8x22b_v0.1": "Mixtral-8x22B-v0.1",
-    "mistral_7b_v0.1": "mistral-7b-v0.1",
-    "ministral_8b": "Ministral-8B-Instruct-2410",
-    "ministral_8b_fp8": "Ministral-8B-Instruct-2410-FP8",
-    "gemma_3_1b_it": "gemma/gemma-3-1b-it",
-    "deepseek_r1_fp8": "DeepSeek-R1/DeepSeek-R1",
-    "deepseek_r1_nvfp4": "DeepSeek-R1/DeepSeek-R1-FP4",
-    "deepseek_v3_lite_fp8": "DeepSeek-V3-Lite/fp8",
-    "deepseek_v3_lite_nvfp4": "DeepSeek-V3-Lite/nvfp4_moe_only",
-    "qwen2_7b_instruct": "Qwen2-7B-Instruct",
-    "qwen_14b_chat": "Qwen-14B-Chat",
-    "qwen3_235b_a22b_fp8": "Qwen3/saved_models_Qwen3-235B-A22B_fp8_hf",
-    "qwen3_235b_a22b_fp4": "Qwen3/saved_models_Qwen3-235B-A22B_nvfp4_hf",
-    "starcoder2_3b": "starcoder2-3b",
-    "starcoder_15b": "starcoder2-15b",
-    "t5": "t5-small",  # not supported for trtllm-bench build config
-    "flan_t5_base":
-    "flan-t5-small",  # not supported for trtllm-bench build config
-    "flan_t5_large":
-    "flan-t5-xl",  # not supported for trtllm-bench build config
-    "whisper_large_v3":
-    "whisper-models/large-v3",  # not supported for trtllm-bench tokenizer
-    "bart_large_cnn": "bart-large-cnn",  # not safetensors repo
-    "mbart_large_50_many_to_one_mmt": "mbart-large-50-many-to-one-mmt",
-    "mamba_130m": "mamba/mamba-130m-hf",
-    "mamba_370m": "mamba/mamba-370m-hf",
-    "mamba_2.8b": "mamba/mamba-2.8b-hf",
-    "gpt_20b": "gpt-neox-20b",
-    "gpt_350m_moe": "gpt2-medium",
-    "phi_3_mini_4k_instruct": "Phi-3/Phi-3-mini-4k-instruct",
-    "phi_3_mini_128k_instruct": "Phi-3/Phi-3-mini-128k-instruct",
-    "phi_4_mini_instruct": "Phi-4-mini-instruct",
-    "phi_4_multimodal_instruct": "multimodals/Phi-4-multimodal-instruct",
-    "phi_4_multimodal_instruct_image": "multimodals/Phi-4-multimodal-instruct",
-    "phi_4_multimodal_instruct_audio": "multimodals/Phi-4-multimodal-instruct",
-    "bielik_11b_v2.2_instruct": "Bielik-11B-v2.2-Instruct",
-    "bielik_11b_v2.2_instruct_fp8": "Bielik-11B-v2.2-Instruct-FP8",
-}
-# Model PATH of HuggingFace
-HF_MODEL_PATH = {
-    "llama_v2_7b_hf": "meta-llama/Llama-2-7b-hf",
-    "llama_v2_70b_hf": "meta-llama/Llama-2-70b-hf",
-    "falcon_180b_hf": "tiiuae/falcon-180B",
-    "gptj_6b_hf": "EleutherAI/gpt-j-6b",
-    "llama_v3_8b_hf": "meta-llama/Meta-Llama-3-8B",
-    "llama_v3.1_8b_hf": "meta-llama/Llama-3.1-8B",
-    "llama_v3.1_8b_instruct_hf": "nvidia/Llama-3.1-8B-Instruct-FP8",
-    "llama_v3.1_70b_instruct_hf": "meta-llama/Meta-Llama-3.1-70B-Instruct",
-    "llama_v3_70b_hf": "meta-llama/Meta-Llama-3-70B",
-    "llama_v3.1_70b_hf": "meta-llama/Llama-3.1-70B",
-    "llama_v3.1_405b_hf": "meta-llama/Llama-3.1-405B",
-    "llama_v3.1_nemotron_nano_8b_hf": "nvidia/Llama-3.1-Nemotron-Nano-8B-v1",
-    "llama_v3.1_nemotron_nano_8b_fp8_hf":
-    "nvidia/Llama-3.1-Nemotron-Nano-8B-v1-FP8",
-    "llama_v3.3_nemotron_super_49b_hf":
-    "nvidia/Llama-3_3-Nemotron-Super-49B-v1",
-    "llama_v3.3_nemotron_super_49b_fp8_hf":
-    "nvidia/Llama-3_3-Nemotron-Super-49B-v1-FP8",
-    "llama_v3.1_nemotron_ultra_253b_fp8_hf":
-    "nvidia/Llama-3_1-Nemotron-Ultra-253B-v1-FP8",
-    "mixtral_8x7b_v0.1_hf": "mistralai/Mixtral-8x7B-v0.1",
-    "mixtral_8x7b_v0.1_instruct_hf": "mistralai/Mixtral-8x7B-Instruct-v0.1",
-    "mistral_7b_v0.1_hf": "mistralai/Mistral-7B-v0.1",
-    "ministral_8b_hf": "mistralai/Ministral-8B-Instruct-2410",
-    "flan_t5_base_hf": "google/flan-t5-small",
-    "phi_4_mini_instruct_hf": "microsoft/Phi-4-mini-instruct",
-    "gemma_3_1b_it_hf": "google/gemma-3-1b-it",
-}
-LORA_MODEL_PATH = {
-    "llama_v2_13b":
-    "llama-models-v2/chinese-llama-2-lora-13b",
-    "mixtral_8x7b_0.1":
-    "chinese-mixtral-lora",
-    "llama_v3.1_8b_instruct_fp8":
-    "lora/llama-3-chinese-8b-instruct-v2-lora/",
-    "ministral_8b":
-    "lora/ministral/Ministral-8B-Instruct-2410-Loras-Dummy",  # Dummy LoRA for Ministral
-    "gemma_3_1b_it":
-    "lora/gemma/gemma-3-1b-it-dummy-lora",  # Dummy LoRA for Gemma-3-1B-Instruct
-    "phi_4_multimodal_instruct_image":
-    "multimodals/Phi-4-multimodal-instruct/vision-lora",
-    "phi_4_multimodal_instruct_audio":
-    "multimodals/Phi-4-multimodal-instruct/speech-lora",
-}
-
 TIMING_CACHE_DIR = os.environ.get("TIMING_CACHE_DIR", "")
 
-TRUST_REMOTE_CODE_MODELS = {  # these models require explicit trust_remote_code=True
-    "llama_v3.3_nemotron_super_49b",
-    "llama_v3.3_nemotron_super_49b_fp8",
-    "llama_v3.1_nemotron_ultra_253b",
-    "llama_v3.1_nemotron_ultra_253b_fp8",
+# trtllm-bench throughput's --warmup default.
+TRTLLM_BENCH_DEFAULT_WARMUP = 2
+
+
+class NotEnoughSamplesError(ValueError):
+    """A real-text source holds fewer usable articles than a dataset file asks for."""
+
+
+# Models served with the Nemotron reasoning/tool parsers, a long max model len
+# and a longer server-start timeout. "nano-v3" and "nemotron-v3" are two
+# registered names for the same reasoning parser, so Lightning belongs here too.
+NEMOTRON_SUPER_MODELS = {
+    "nemotron_3_super_120b_nvfp4",
+    "nemotron_3_super_120b_nvfp4_mtp",
+    "nemotron_3_ultra_550b_nvfp4",
+    "nemotron_3_nano_omni_nvfp4",
+    "nemotron_3_nano_omni_nvfp4_image",
+    "nemotron_3.5_lightning_30b_nvfp4_mtp",
+    "nemotron_3.5_lightning_30b_bf16_mtp",
 }
+
+# Cases that run out of memory on H100 at the default KV cache fraction, keyed
+# by (model, input length, output length) and mapped to the fraction they run
+# with there: KV cache sizing does not yet reserve memory for a full batch of
+# logits. Remove an entry once it does. 128/128 is not KV-bound (0.75); the
+# long cases are KV-bound on H100, so they keep more KV (0.82).
+_H100_KV_CACHE_FRACTION_CAPS = {
+    ("qwen3.5_122b_a10b", 128, 128): 0.75,
+    ("qwen3.5_122b_a10b", 500, 2000): 0.82,
+    ("qwen3.5_122b_a10b", 2000, 500): 0.82,
+    ("qwen3.5_122b_a10b", 1000, 2000): 0.82,
+}
+
+KIMI_K3_MODELS = {"kimi_k3"}
+DEEPSEEK_V41_MODELS = {
+    "deepseek_v41_flash_nvfp4",
+    "deepseek_v41_flash_nvfp4_dspark",
+}
+GLM53_FLASH_NVFP4_MODELS = {
+    "glm_5.3_flash_nvfp4_mtp_bf16_kv",
+    "glm_5.3_flash_nvfp4",
+    "glm_5.3_flash_nvfp4_mtp",
+}
+QWEN38_MTP_MODELS = {
+    "qwen3.8_flash_next_nvfp4_mtp_tep4",
+    "qwen3.8_flash_next_fp8_mtp_tep4",
+    "qwen3.8_max_fp4_mtp",
+    "qwen3.8_flash_next_fp8_mtp",
+    "qwen3.8_flash_next_fp4_mtp",
+}
+KIMI_K3_SERVER_ENV = {
+    "TLLM_TRTLLMGEN_FORCE_SEPARATED_ROUTING": "1",
+}
+
+TRUST_REMOTE_CODE_MODELS = {  # these models require explicit trust_remote_code=True
+    "kimi_k3_nvfp4_dep8",
+    "minimax_m3.1_flash_nvfp4",
+    "minimax_m3.1_flash_nvfp4_dspark",
+    "muse_spark_open_nvfp4_agentx",
+    *GLM53_FLASH_NVFP4_MODELS,
+    *DEEPSEEK_V41_MODELS,
+    *QWEN38_MTP_MODELS,
+    "kimi_k2.5_fp4",
+    "kimi_k3",
+    "minimax_m3_fp4",
+    "nemotron_3_super_120b_nvfp4",
+    "nemotron_3_super_120b_nvfp4_mtp",
+    "nemotron_3_super_120b_fp8",
+    "nemotron_3_ultra_550b_nvfp4",
+    "glm_5.3_fp8",
+    "glm_5.3_flash_fp8",
+    "minimax_m3_mxfp8",
+    "qwen3.6_35b_a3b_fp4",
+    "qwen3.6_35b_a3b_fp4_mtp",
+    "qwen3.8_27b",
+    "qwen3.8_27b_fp4",
+    "qwen3.8_flash_next_fp4",
+    "qwen3.8_flash_next_fp8",
+    "nemotron_3_nano_omni_nvfp4",
+    "nemotron_3_nano_omni_nvfp4_image",
+    "nemotron_3.5_lightning_30b_nvfp4_mtp",
+    "nemotron_3.5_lightning_30b_bf16_mtp",
+    "nemotron_nano_12b_v2",
+}
+
+# Models that use random_image dataset in serve mode benchmarks. Also used by
+# get_fixed_dataset_sequence_length() to exclude variable image-token counts.
+# Maps model name to (width, height, num_images) tuple.
+SERVE_IMAGE_MODELS = {
+    "nemotron_3_nano_omni_nvfp4_image": (1526, 1024, 1),
+}
+
+# Models that require openai-chat backend for benchmark_serving. Also used by
+# get_fixed_dataset_sequence_length() to exclude chat-template tokens.
+# (e.g., reasoning / multimodal models that use chat completions API).
+OPENAI_CHAT_BACKEND_MODELS = {
+    "nemotron_3_nano_omni_nvfp4",
+    "nemotron_3_nano_omni_nvfp4_image",
+}
+
+# Spec-dec models and their non-speculative controls use real text in serve tests.
+SPEC_DEC_REAL_DATASET_MODELS = {
+    **{
+        model: "cnn_dailymail"
+        for model in GLM53_FLASH_NVFP4_MODELS
+    },
+    **{
+        model: "cnn_dailymail"
+        for model in DEEPSEEK_V41_MODELS | QWEN38_MTP_MODELS
+    },
+    "nemotron_3_super_120b_nvfp4_mtp": "cnn_dailymail",
+    "nemotron_3.5_lightning_30b_nvfp4_mtp": "cnn_dailymail",
+    "nemotron_3.5_lightning_30b_bf16_mtp": "cnn_dailymail",
+    "gpt_oss_120b_eagle3": "cnn_dailymail",
+    "qwen3.6_35b_a3b_fp4_mtp": "cnn_dailymail",
+}
+
+# All spec-decoding models (MTP, Eagle3, etc.). Used to skip --ignore-eos in
+# benchmark client commands and fixed sequence-length inference: forcing
+# generation past EOS produces unstable acceptance rates for spec-dec.
+SPEC_DEC_MODELS = {
+    "minimax_m3.1_flash_nvfp4_dspark",
+    "glm_5.3_flash_fp8_mtp",
+    "deepseek_v4_pro_base_fp8",
+    *QWEN38_MTP_MODELS,
+    "qwen3_4b_eagle3",
+    "qwen3_235b_a22b_fp4_eagle3",
+    "gpt_oss_120b_eagle3",
+    "gpt_oss_120b_eagle3_throughput",
+    "qwen3.6_35b_a3b_fp4_mtp",
+    *SPEC_DEC_REAL_DATASET_MODELS,
+}
+
+
+def get_model_dir(model_name: str):
+    # HF models use the repo id verbatim (downloaded at runtime, no LLM_MODELS_ROOT prefix).
+    if model_name in HF_MODEL_PATH.keys():
+        return HF_MODEL_PATH[model_name]
+    if model_name in MODEL_PATH_DICT.keys():
+        return os.path.join(llm_models_root(), MODEL_PATH_DICT[model_name])
+    return ""
+
+
+def get_dataset_path():
+    return os.path.join(llm_models_root(), "datasets",
+                        "ShareGPT_V3_unfiltered_cleaned_split.json")
 
 
 def cpu_socket_count_gt_1():
@@ -203,19 +219,19 @@ def cpu_socket_count_gt_1():
 
 # A helper function to import allowed_configs.py.
 def import_allowed_perf_config():
-    if trt_environment:
-        from llm import allowed_configs
+    global ALLOWED_CONFIGS_CACHE
+    if ALLOWED_CONFIGS_CACHE is None:
+        import allowed_configs
+        ALLOWED_CONFIGS_CACHE = allowed_configs
     else:
-        global ALLOWED_CONFIGS_CACHE
-        if ALLOWED_CONFIGS_CACHE is None:
-            sys.path.append((os.path.join(get_llm_root(),
-                                          "tests/integration/defs/perf")))
-            import allowed_configs
-            ALLOWED_CONFIGS_CACHE = allowed_configs
-        else:
-            allowed_configs = ALLOWED_CONFIGS_CACHE
+        allowed_configs = ALLOWED_CONFIGS_CACHE
     return allowed_configs
 
+
+# Covers both the C++ KVCacheManager and the Python KV cache manager v2 log lines.
+KV_CACHE_SIZE_LOG_QUERY = re.compile(
+    r".*Allocated ([\d\.]+) GiB for max tokens in paged KV cache.*"
+    r"|.*KV cache manager v2 device quota set to ([\d\.]+)\s*GiB.*")
 
 # Regex commands used to parse the metric result for the metric type.
 PERF_METRIC_LOG_QUERIES = {
@@ -229,7 +245,7 @@ PERF_METRIC_LOG_QUERIES = {
     re.compile(r"\[BENCHMARK\].* avg_sequence_latency\(ms\) ([\d\.]+)"),
     PerfMetricType.SEQ_THROUGHPUT:
     re.compile(r"\[BENCHMARK\].* seq_throughput\(seq\/sec\) ([\d\.]+)"),
-    PerfMetricType.TOKEN_THROUGHPUT:
+    PerfMetricType.TOTAL_OUTPUT_THROUGHPUT:
     re.compile(
         r"\[BENCHMARK\].* (?:token_throughput\(token\/sec\)|tokensPerSec|tokens_per_sec) ([\d\.]+)"
     ),
@@ -248,35 +264,111 @@ PERF_METRIC_LOG_QUERIES = {
     PerfMetricType.CONTEXT_GPU_MEMORY:
     re.compile(r".*Allocated ([\d\.]+) MiB for execution context memory.*"),
     PerfMetricType.KV_CACHE_SIZE:
-    re.compile(r".*Allocated ([\d\.]+) GiB for max tokens in paged KV cache.*"),
+    KV_CACHE_SIZE_LOG_QUERY,
 }
+
 BENCH_PERF_METRIC_LOG_QUERIES = {
     PerfMetricType.BUILD_TIME:
     re.compile(r"Engine generation completed in ([\d\.]+) seconds"),
     PerfMetricType.INFERENCE_TIME:
     re.compile(r"Total Latency \(ms\):\s+([\d\.]+)"),
-    PerfMetricType.TOKEN_THROUGHPUT:
-    re.compile(r"GPU Output Throughput \(tps\/gpu\):\s+([\d\.]+)"),
+    PerfMetricType.TOTAL_OUTPUT_THROUGHPUT:
+    re.compile(r"Total Output Throughput \(tokens\/sec\):\s+([\d\.]+)"),
+    PerfMetricType.TOTAL_TOKEN_THROUGHPUT:
+    re.compile(r"Total Token Throughput \(tokens\/sec\):\s+([\d\.]+)"),
     PerfMetricType.SEQ_THROUGHPUT:
     re.compile(r"Request Throughput \(req\/sec\):\s+([\d\.]+)"),
     PerfMetricType.FIRST_TOKEN_TIME:
     re.compile(r"Average time-to-first-token \[TTFT\] \(ms\):\s+([\d\.]+)"),
     PerfMetricType.OUTPUT_TOKEN_TIME:
     re.compile(r"Average time-per-output-token \[TPOT\] \(ms\):\s+([\d\.]+)"),
+    PerfMetricType.KV_CACHE_SIZE:
+    KV_CACHE_SIZE_LOG_QUERY,
+    PerfMetricType.PER_USER_OUTPUT_THROUGHPUT:
+    re.compile(
+        r"Per User Output Throughput \[w\/ ctx\] \(tps\/user\):\s+([\d\.]+)"),
+    PerfMetricType.PER_GPU_OUTPUT_THROUGHPUT:
+    re.compile(r"Per GPU Output Throughput \(tps\/gpu\):\s+([\d\.]+)"),
 }
+
+AGGR_SERVER_PERF_METRIC_LOG_QUERIES = {
+    PerfMetricType.SEQ_THROUGHPUT:
+    re.compile(r"Request throughput \(req\/s\):\s+(-?[\d\.]+)"),
+    PerfMetricType.TOTAL_OUTPUT_THROUGHPUT:
+    re.compile(r"Output token throughput \(tok\/s\):\s+(-?[\d\.]+)"),
+    PerfMetricType.TOTAL_TOKEN_THROUGHPUT:
+    re.compile(r"Total Token throughput \(tok\/s\):\s+(-?[\d\.]+)"),
+    PerfMetricType.USER_THROUGHPUT:
+    re.compile(r"User throughput \(tok\/s\):\s+(-?[\d\.]+)"),
+    PerfMetricType.FIRST_TOKEN_TIME:
+    re.compile(
+        r"Mean TTFT \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
+    PerfMetricType.MEDIAN_FIRST_TOKEN_TIME:
+    re.compile(
+        r"Median TTFT \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
+    PerfMetricType.P99_FIRST_TOKEN_TIME:
+    re.compile(r"P99 TTFT \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
+    PerfMetricType.INTER_TOKEN_TIME:
+    re.compile(r"Mean ITL \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
+    PerfMetricType.MEDIAN_INTER_TOKEN_TIME:
+    re.compile(
+        r"Median ITL \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
+    PerfMetricType.P99_INTER_TOKEN_TIME:
+    re.compile(r"P99 ITL \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
+    PerfMetricType.OUTPUT_TOKEN_TIME:
+    re.compile(
+        r"Mean TPOT \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
+    PerfMetricType.MEDIAN_OUTPUT_TOKEN_TIME:
+    re.compile(
+        r"Median TPOT \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
+    PerfMetricType.P99_OUTPUT_TOKEN_TIME:
+    re.compile(r"P99 TPOT \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
+    PerfMetricType.INFERENCE_TIME:
+    re.compile(r"Mean E2EL \(ms\):\s+(-?[\d\.]+)"),
+    PerfMetricType.MEDIAN_INFERENCE_TIME:
+    re.compile(r"Median E2EL \(ms\):\s+(-?[\d\.]+)"),
+    PerfMetricType.P99_INFERENCE_TIME:
+    re.compile(r"P99 E2EL \(ms\):\s+(-?[\d\.]+)"),
+    # Printed by the KV cache manager on server startup, same as trtllm-bench.
+    PerfMetricType.KV_CACHE_SIZE:
+    KV_CACHE_SIZE_LOG_QUERY,
+}
+
 # (Relative threshold, Absolute threshold) for all metric types
 PERF_METRIC_THRESHOLD = {
     PerfMetricType.BUILD_TIME: (0.1, 30),  # Ignore build time regression < 30ms
     PerfMetricType.INFERENCE_TIME:
     (0.1, 50),  # Ignore inference time regression < 50ms
+    PerfMetricType.MEDIAN_INFERENCE_TIME:
+    (0.1, 50),  # Ignore median inference time regression < 50ms
+    PerfMetricType.P99_INFERENCE_TIME:
+    (0.1, 50),  # Ignore p99 inference time regression < 50ms
     PerfMetricType.FIRST_TOKEN_TIME:
     (0.1, 50),  # Ignore first token time regression < 50ms
+    PerfMetricType.MEDIAN_FIRST_TOKEN_TIME:
+    (0.1, 50),  # Ignore median first token time regression < 50ms
+    PerfMetricType.P99_FIRST_TOKEN_TIME:
+    (0.1, 50),  # Ignore p99 first token time regression < 50ms
     PerfMetricType.OUTPUT_TOKEN_TIME:
     (0.1, 50),  # Ignore per output token time regression < 50ms
+    PerfMetricType.MEDIAN_OUTPUT_TOKEN_TIME:
+    (0.1, 50),  # Ignore median output token time regression < 50ms
+    PerfMetricType.P99_OUTPUT_TOKEN_TIME:
+    (0.1, 50),  # Ignore p99 output token time regression < 50ms
+    PerfMetricType.INTER_TOKEN_TIME:
+    (0.1, 50),  # Ignore inter token time regression < 50ms
+    PerfMetricType.MEDIAN_INTER_TOKEN_TIME:
+    (0.1, 50),  # Ignore median inter token time regression < 50ms
+    PerfMetricType.P99_INTER_TOKEN_TIME:
+    (0.1, 50),  # Ignore p99 inter token time regression < 50ms
     PerfMetricType.SEQ_LATENCY: (0.1, 50),  # Ignore latency regression < 50ms
-    PerfMetricType.TOKEN_THROUGHPUT: (
+    PerfMetricType.TOTAL_OUTPUT_THROUGHPUT: (
         -0.1, 10
     ),  # Ignore throughput regression < 10 tokens/s. Negative rel threshold is to indicate that larger is better.
+    PerfMetricType.TOTAL_TOKEN_THROUGHPUT: (-0.1, 10),
+    PerfMetricType.USER_THROUGHPUT: (-0.1, 10),
+    PerfMetricType.PER_USER_OUTPUT_THROUGHPUT: (-0.1, 10),
+    PerfMetricType.PER_GPU_OUTPUT_THROUGHPUT: (-0.1, 10),
     PerfMetricType.SEQ_THROUGHPUT: (
         -0.1, 10
     ),  # Ignore throughput regression < 10 tokens/s. Negative rel threshold is to indicate that larger is better.
@@ -293,6 +385,35 @@ PERF_METRIC_THRESHOLD = {
     PerfMetricType.KV_CACHE_SIZE: (-0.1, 50),  # Ignore value < 50MiB
 }
 
+PERF_METRIC_STRING = {
+    PerfMetricType.BUILD_TIME: "build_time",
+    PerfMetricType.INFERENCE_TIME: "mean_e2el",
+    PerfMetricType.MEDIAN_INFERENCE_TIME: "median_e2el",
+    PerfMetricType.P99_INFERENCE_TIME: "p99_e2el",
+    PerfMetricType.FIRST_TOKEN_TIME: "mean_ttft",
+    PerfMetricType.MEDIAN_FIRST_TOKEN_TIME: "median_ttft",
+    PerfMetricType.P99_FIRST_TOKEN_TIME: "p99_ttft",
+    PerfMetricType.OUTPUT_TOKEN_TIME: "mean_tpot",
+    PerfMetricType.MEDIAN_OUTPUT_TOKEN_TIME: "median_tpot",
+    PerfMetricType.P99_OUTPUT_TOKEN_TIME: "p99_tpot",
+    PerfMetricType.INTER_TOKEN_TIME: "mean_itl",
+    PerfMetricType.MEDIAN_INTER_TOKEN_TIME: "median_itl",
+    PerfMetricType.P99_INTER_TOKEN_TIME: "p99_itl",
+    PerfMetricType.SEQ_LATENCY: "seq_latency",
+    PerfMetricType.TOTAL_OUTPUT_THROUGHPUT: "total_output_throughput",
+    PerfMetricType.TOTAL_TOKEN_THROUGHPUT: "total_token_throughput",
+    PerfMetricType.USER_THROUGHPUT: "user_throughput",
+    PerfMetricType.SEQ_THROUGHPUT: "seq_throughput",
+    PerfMetricType.INFERENCE_PEAK_GPU_MEMORY: "inference_peak_gpu_memory",
+    PerfMetricType.BUILD_PEAK_CPU_MEMORY: "build_peak_cpu_memory",
+    PerfMetricType.BUILD_PEAK_GPU_MEMORY: "build_peak_gpu_memory",
+    PerfMetricType.ENGINE_SIZE: "engine_size",
+    PerfMetricType.CONTEXT_GPU_MEMORY: "context_gpu_memory",
+    PerfMetricType.KV_CACHE_SIZE: "kv_cache_size",
+    PerfMetricType.PER_USER_OUTPUT_THROUGHPUT: "per_user_output_throughput",
+    PerfMetricType.PER_GPU_OUTPUT_THROUGHPUT: "per_gpu_output_throughput",
+}
+
 BUILDER_METRICS = [
     PerfMetricType.BUILD_TIME, PerfMetricType.BUILD_PEAK_CPU_MEMORY,
     PerfMetricType.BUILD_PEAK_GPU_MEMORY, PerfMetricType.ENGINE_SIZE
@@ -304,24 +425,33 @@ INFERENCE_METRICS = [
     PerfMetricType.CONTEXT_GPU_MEMORY,
 ]
 
-BERT_CPP_INFERENCE_METRICS = [
-    PerfMetricType.INFERENCE_TIME,
-    PerfMetricType.CONTEXT_GPU_MEMORY,
-]
-
-MANAGER_INFERENCE_METRICS = [
-    PerfMetricType.INFERENCE_TIME,
-    PerfMetricType.TOKEN_THROUGHPUT,
-    PerfMetricType.CONTEXT_GPU_MEMORY,
+AGGR_SERVER_METRICS = [
     PerfMetricType.SEQ_THROUGHPUT,
-    PerfMetricType.SEQ_LATENCY,
-    PerfMetricType.KV_CACHE_SIZE,
+    PerfMetricType.TOTAL_OUTPUT_THROUGHPUT,
+    PerfMetricType.TOTAL_TOKEN_THROUGHPUT,
+    PerfMetricType.USER_THROUGHPUT,
+    PerfMetricType.FIRST_TOKEN_TIME,
+    PerfMetricType.MEDIAN_FIRST_TOKEN_TIME,
+    PerfMetricType.P99_FIRST_TOKEN_TIME,
+    PerfMetricType.OUTPUT_TOKEN_TIME,
+    PerfMetricType.MEDIAN_OUTPUT_TOKEN_TIME,
+    PerfMetricType.P99_OUTPUT_TOKEN_TIME,
+    PerfMetricType.INTER_TOKEN_TIME,
+    PerfMetricType.MEDIAN_INTER_TOKEN_TIME,
+    PerfMetricType.P99_INTER_TOKEN_TIME,
+    PerfMetricType.INFERENCE_TIME,
+    PerfMetricType.MEDIAN_INFERENCE_TIME,
+    PerfMetricType.P99_INFERENCE_TIME,
 ]
 
 BENCH_INFERENCE_METRICS = [
     PerfMetricType.INFERENCE_TIME,
-    PerfMetricType.TOKEN_THROUGHPUT,
+    PerfMetricType.TOTAL_OUTPUT_THROUGHPUT,
+    PerfMetricType.TOTAL_TOKEN_THROUGHPUT,
+    PerfMetricType.PER_GPU_OUTPUT_THROUGHPUT,
+    PerfMetricType.PER_USER_OUTPUT_THROUGHPUT,
     PerfMetricType.SEQ_THROUGHPUT,
+    PerfMetricType.KV_CACHE_SIZE,
 ]
 
 
@@ -346,6 +476,26 @@ class PerfTestMetric(NamedTuple):
     cmd_idx: int
 
 
+# Test-name options also consumed by the launcher, with their YAML paths.
+_LAUNCH_OPTIONS = {
+    'maxbs': ('max_batch_size', 'max_batch_size'),
+    'maxnt': ('max_num_tokens', 'max_num_tokens'),
+    'tp': ('tp_size', 'tensor_parallel_size'),
+    'pp': ('pp_size', 'pipeline_parallel_size'),
+    'ep': ('ep_size', 'moe_expert_parallel_size'),
+    'kv_frac': ('kv_cache_free_gpu_mem_fraction',
+                'kv_cache_config.free_gpu_memory_fraction'),
+}
+
+
+def _launch_options_in(config: dict):
+    for option, (attribute, path) in _LAUNCH_OPTIONS.items():
+        parent, _, key = path.rpartition('.')
+        section = config.get(parent, {}) if parent else config
+        if section is not None and key in section:
+            yield option, attribute, section, key
+
+
 class PerfTestConfig:
     """
     Configurations defining the LLM perf test.
@@ -357,11 +507,9 @@ class PerfTestConfig:
         *,
         model_name: str = "",
         runtime: str = "python",
-        static_batching: str = "",
         api: str = "",
         streaming: str = "",
-        backend: str = "",
-        mode: str = "plugin",
+        backend: str = "pytorch",
         data_type: str = "float16",
         max_batch_size: int = 512,
         max_num_tokens: int = 2048,
@@ -374,27 +522,26 @@ class PerfTestConfig:
         num_reqs: int = 512,
         concurrency: int = -1,
         quantization: str = "",
+        kv_cache_free_gpu_mem_fraction: float = 0.9,
         kv_cache_dtype: str = "auto",
         ep_size: int = None,
         tp_size: int = 1,
         pp_size: int = 1,
         num_gpus: int = 1,
-        kv_cache_free_gpu_mem_fraction: float = 0.9,
+        moe_backend: str | None = None,
+        prefix_len: int = 0,
+        cfg_presets: str | None = None,
     ):
         # The model name.
         self.model_name = model_name
-        # Python or cpp/cppmanager runtime.
+        # Python, bench, or serve runtime.
         self.runtime = runtime
-        # static batching for gptManagerBenchmark
-        self.static_batching = static_batching
         # API Type: only executor is allowed
         self.api = api
-        # Backend Type: pytorch or cpp
+        # Backend type: pytorch
         self.backend = backend
         # Streaming responses
         self.streaming = streaming
-        # Plugin or OOTB mode.
-        self.mode = mode
         # Activation dtype.
         self.data_type = data_type
         # Percentage of weights that resides on GPU.
@@ -419,6 +566,8 @@ class PerfTestConfig:
         self.concurrency = concurrency
         # Quantization type.
         self.quantization = quantization
+        # KV cache free gpu mem fraction
+        self.kv_cache_free_gpu_mem_fraction = kv_cache_free_gpu_mem_fraction
         # KV Cache dtype
         self.kv_cache_dtype = kv_cache_dtype
         # Multiple Profiles
@@ -431,12 +580,16 @@ class PerfTestConfig:
         self.pp_size = pp_size
         # Number of GPUs.
         self.num_gpus = num_gpus
-        # Just build engines
-        self.build_only = False
-        # kv cache free gpu mem fraction
-        self.kv_cache_free_gpu_mem_fraction = kv_cache_free_gpu_mem_fraction
+        self.moe_backend = moe_backend
+        # Shared random prefix length (serve only), added in front of every prompt.
+        self.prefix_len = prefix_len
+        # "+"-joined presets with optional per-recipe field overrides.
+        self.cfg_presets = cfg_presets
+        self.explicit_options: set[str] = set()
 
     def to_string(self,
+                  custom_server_name: str = None,
+                  custom_client_name: str = None,
                   custom_bs: int = None,
                   custom_input_len: int = None,
                   custom_output_len: int = None) -> str:
@@ -444,26 +597,20 @@ class PerfTestConfig:
         # First, add the model name.
         entries = [self.model_name]
 
-        if self.runtime == "cpp":  # bertBenchmark runtime
-            entries.append(f"cpp")
-        elif self.runtime == "cppmanager":  # gptManagerBenchmark runtime
-            entries.append(f"cppmanager")
-            if self.api == "exe":  # executor
-                entries.append(f"exe")
-            if self.streaming == "streaming":
-                entries.append(f"streaming")
-            if self.static_batching == "static_batching":
-                entries.append(f"static_batching")
-        elif self.runtime == "bench":  # trtllm-bench
-            entries.append(f"bench")
+        if self.runtime == "serve":
+            entries.append("serve")
             if self.backend == 'pytorch':
-                entries.append(f"pytorch")
+                entries.append("pytorch")
             if self.streaming == "streaming":
-                entries.append(f"streaming")
+                entries.append("streaming")
+        elif self.runtime == "bench":
+            entries.append("bench")
+            if self.backend == 'pytorch':
+                entries.append("pytorch")
+            if self.streaming == "streaming":
+                entries.append("streaming")
 
-        # Add mode and dtype.
-        if self.runtime != "bench":
-            entries.append(self.mode)
+        # Add dtype.
         entries.append(self.data_type)
 
         if self.gpu_weights_percent != -1:
@@ -478,8 +625,9 @@ class PerfTestConfig:
         # Add Max number of tokens.
         entries.append(f"maxnt:{self.max_num_tokens}")
 
-        if self.build_only:
-            entries.append(f"build_only")
+        # Add kv cache free gpu mem fraction.
+        if self.kv_cache_free_gpu_mem_fraction != 0.9:
+            entries.append(f"kv_frac:{self.kv_cache_free_gpu_mem_fraction}")
 
         if self.batch_sizes[0] > 0:
             # Add batch size(s).
@@ -548,9 +696,14 @@ class PerfTestConfig:
         if self.num_gpus > 1:
             entries.append(f"gpus:{self.num_gpus}")
 
-        # Add kv cache free gpu mem fraction.
-        if self.kv_cache_free_gpu_mem_fraction != 0.9:
-            entries.append(f"kv_frac:{self.kv_cache_free_gpu_mem_fraction}")
+        if self.moe_backend is not None:
+            entries.append(f"moe:{self.moe_backend}")
+
+        if self.prefix_len > 0:
+            entries.append(f"prefix:{self.prefix_len}")
+
+        if self.cfg_presets is not None:
+            entries.append(f"cfg:{self.cfg_presets}")
 
         # Concatenate labels with "-".
         return "-".join(entries)
@@ -563,20 +716,25 @@ class PerfTestConfig:
         Populate the config properties given the test param string.
         """
 
-        # Extract configs from test param labels.
-        labels = test_param_labels.split("-")
+        # Keep hyphens in curated YAML filenames within the final cfg label.
+        case, separator, presets = test_param_labels.partition("-cfg:")
+        labels = case.split("-")
+        self.explicit_options = {
+            label.partition(':')[0]
+            for label in labels if ':' in label
+        }
+        if separator:
+            labels.append(f"cfg:{presets}")
 
         self.model_name = labels.pop(0)
-        assert labels[0] in ["cpp", "cppmanager", "bench"], \
-            f"Invalid runtime {labels[0]}!"
+
+        assert labels[0] in ["serve", "bench"], \
+            f"Unsupported runtime '{labels[0]}'; only 'serve' and 'bench' are supported."
         self.runtime = labels.pop(0)
+
         self.api = labels.pop(0) if labels[0] == "exe" else ""
-        self.backend = labels.pop(0) if labels[0] == "pytorch" else ""
+        self.backend = labels.pop(0) if labels[0] == "pytorch" else "pytorch"
         self.streaming = labels.pop(0) if labels[0] == "streaming" else ""
-        self.static_batching = labels.pop(
-            0) if labels[0] == "static_batching" else ""
-        if self.runtime != "bench":
-            self.mode = labels.pop(0)
         self.data_type = labels.pop(0)
         if labels[0].startswith("gwp"):
             self.gpu_weights_percent = float(labels.pop(0).replace("gwp:", ""))
@@ -591,32 +749,30 @@ class PerfTestConfig:
         if labels[0].startswith("maxnt"):
             self.max_num_tokens = int(labels.pop(0).replace("maxnt:", ""))
 
-        if labels[0] == "build_only":
-            self.build_only = True
-            labels.pop(0)
+        if labels[0].startswith("kv_frac"):
+            self.kv_cache_free_gpu_mem_fraction = float(
+                labels.pop(0).replace("kv_frac:", ""))
 
-        if not self.build_only:
-            if labels[0].startswith("bs:"):
-                self.batch_sizes = [
-                    int(x) for x in labels.pop(0).replace("bs:", "").split("+")
-                ]
-            else:
-                self.batch_sizes = [0]
+        if labels[0].startswith("bs:"):
+            self.batch_sizes = [
+                int(x) for x in labels.pop(0).replace("bs:", "").split("+")
+            ]
+        else:
+            self.batch_sizes = [0]
 
-            if labels[0].startswith("input_output_len"):
-                io_lens = labels.pop(0).replace("input_output_len:",
-                                                "").split("+")
-                self.input_lens = [int(x.split(",")[0]) for x in io_lens]
-                self.output_lens = [int(x.split(",")[1]) for x in io_lens]
-            elif labels[0].startswith("input_len"):
-                self.input_lens = [
-                    int(x)
-                    for x in labels.pop(0).replace("input_len:", "").split("+")
-                ]
-                self.output_lens = []
-            else:
-                raise RuntimeError(
-                    f"Unexpected test name label for seq lens: {labels[0]}!")
+        if labels[0].startswith("input_output_len"):
+            io_lens = labels.pop(0).replace("input_output_len:", "").split("+")
+            self.input_lens = [int(x.split(",")[0]) for x in io_lens]
+            self.output_lens = [int(x.split(",")[1]) for x in io_lens]
+        elif labels[0].startswith("input_len"):
+            self.input_lens = [
+                int(x)
+                for x in labels.pop(0).replace("input_len:", "").split("+")
+            ]
+            self.output_lens = []
+        else:
+            raise RuntimeError(
+                f"Unexpected test name label for seq lens: {labels[0]}!")
 
         if len(labels) > 0:
             self.num_beams = 1 if not labels[0].startswith("beams:") else int(
@@ -659,23 +815,45 @@ class PerfTestConfig:
             self.num_gpus = 1 if not labels[0].startswith("gpus:") else int(
                 labels.pop(0).replace("gpus:", ""))
 
-        if len(labels) > 0:
-            self.kv_cache_free_gpu_mem_fraction = 0.9 if not labels[
-                0].startswith("kv_frac:") else float(
-                    labels.pop(0).replace("kv_frac:", ""))
+        self.moe_backend = None
+        if labels and labels[0].startswith("moe:"):
+            self.moe_backend = labels.pop(0).removeprefix("moe:")
+
+        self.prefix_len = 0
+        if labels and labels[0].startswith("prefix:"):
+            self.prefix_len = int(labels.pop(0).removeprefix("prefix:"))
+
+        self.cfg_presets = None
+        if labels and labels[0].startswith("cfg:"):
+            self.cfg_presets = labels.pop(0).removeprefix("cfg:")
 
         assert len(
             labels
         ) == 0, f"Invalid test name! Some labels cannot be parsed: {labels}"
 
-        # Validate the parsed config.
+        supplied = self.explicit_options.copy()
+        if self.cfg_presets is not None:
+            for selection in self.cfg_presets.split("+"):
+                recipe = get_perf_config_preset(selection)
+                for option, attribute, section, key in _launch_options_in(
+                        recipe):
+                    if option not in self.explicit_options:
+                        setattr(self, attribute, section[key])
+                    supplied.add(option)
+
+        self._resolve_topology(supplied)
         self.validate()
+
+    def _resolve_topology(self, supplied: set[str]) -> None:
+        if 'gpus' not in supplied:
+            self.num_gpus = self.tp_size * self.pp_size
+        elif 'tp' not in supplied and self.pp_size > 0:
+            self.tp_size = self.num_gpus // self.pp_size
 
     def validate(self):
         """
         Validate if the config makes sense.
         """
-
         # Validate model name.
         assert len(self.model_name) > 0, "model_name must not be empty!"
         assert "-" not in self.model_name, "model_name must not contain '-' character!"
@@ -685,21 +863,32 @@ class PerfTestConfig:
             allowed_models = allowed_configs.get_allowed_models()
             assert self.model_name in allowed_models, f"model_name {self.model_name} is not in allowed_models!"
 
-        # Validate runtime type.
-        VALID_RUNTIMES = ["cpp", "cppmanager", "bench"]
-        assert self.runtime in VALID_RUNTIMES, f"Invalid runtime {self.runtime}!"
+        VALID_RUNTIMES = ["serve", "bench"]
+        assert self.runtime in VALID_RUNTIMES, \
+            f"Unsupported runtime '{self.runtime}'; only 'serve' and 'bench' are supported."
+        assert self.backend == "pytorch", \
+            f"Unsupported backend '{self.backend}'."
+        if self.runtime == "serve":
+            assert self.backend == "pytorch", \
+                "The serve runtime supports only the pytorch backend."
 
-        # Validate plugin mode.
-        VALID_MODES = ["plugin", "ootb", "ootb_except_mha"]
-        if self.runtime == "cppmanager":
-            VALID_MODES += ["plugin_ifb"]
-        assert self.mode in VALID_MODES, f"Invalid mode {self.mode}!"
+        if self.moe_backend is not None:
+            assert self.moe_backend, "moe backend must not be empty!"
+            assert self.backend == "pytorch", \
+                "moe backend overrides require the pytorch backend!"
 
         # Validate dtype.
         VALID_DTYPES = ["float32", "float16", "bfloat16", "float8", "float4"]
         assert self.data_type in VALID_DTYPES, f"Invalid data_type {self.data_type}!"
         VALID_KV_CACHE_DTYPES = ["auto", "fp8"]
         assert self.kv_cache_dtype in VALID_KV_CACHE_DTYPES, f"Invalid kv_cache_dtype {self.kv_cache_dtype}!"
+
+        if self.prefix_len > 0:
+            assert self.runtime == "serve", \
+                "prefix (shared random prompt prefix) requires the serve runtime!"
+            assert self.model_name not in SPEC_DEC_REAL_DATASET_MODELS \
+                and self.model_name not in SERVE_IMAGE_MODELS, \
+                "prefix applies only to the random text dataset!"
 
         # Validate quantization mode.
         if self.model_name in MODEL_PATH_DICT.keys():
@@ -729,56 +918,49 @@ class PerfTestConfig:
         if self.pp_size > 1:
             assert self.model_name in MODEL_PATH_DICT.keys(
             ), f"Invalid model name for pp size {self.pp_size} test"
-        if self.num_gpus > 1 and self.tp_size == 1 and self.pp_size == 1:
-            self.tp_size = self.num_gpus
-
-        if self.tp_size > 1 or self.pp_size > 1 and self.num_gpus == 1:
-            self.num_gpus = self.tp_size * self.pp_size
-
+        assert self.tp_size > 0 and self.pp_size > 0, "TP and PP must be positive!"
         assert self.num_gpus == self.tp_size * self.pp_size, f"Num of GPU shall be equal to TP*PP: {self.num_gpus}, {self.tp_size}, {self.pp_size}"
         if self.gpu_weights_percent != -1:
             assert 0 <= self.gpu_weights_percent <= 1, f"Invalid gpu_weights_percent: {self.gpu_weights_percent}!"
-        if not self.build_only:
-            if self.runtime != "cppmanager" and self.runtime != "bench":
-                print(f"runtime: {self.runtime}")
-                # Validate max batch size.
-                if self.max_batch_size > 0:
-                    assert max(
-                        self.batch_sizes
-                    ) <= self.max_batch_size, f"Batch Size larger than Max Batch Size!"
-                    # Validate bs, seq lens, and num_beams.
-                    assert len(
-                        self.batch_sizes
-                    ) > 0 and self.batch_sizes[0] > 0, f"Empty batch sizes!"
-                assert self.static_batching == "", f"Static Batching only valid for gptManagerBenchmark!"
-                assert self.api == "", f"API Type only valid for gptManagerBenchmark!"
-                assert self.streaming == "", f"Streaming only valid for gptManagerBenchmark and trtllm-bench!"
+        assert len(self.input_lens) > 0, f"Empty input_lens!"
+        if self.is_bert_like():
+            assert len(self.output_lens
+                       ) == 0, f"BERT-like models must not have output_lens!"
+        elif self.model_name != "muse_spark_open_nvfp4_agentx":
+            assert len(
+                self.output_lens
+            ) > 0, f"GPT-like models and enc-dec models must have output_lens!"
 
-            assert len(self.input_lens) > 0, f"Empty input_lens!"
-            if self.is_bert_like():
-                assert len(
-                    self.output_lens
-                ) == 0, f"BERT-like models must not have output_lens!"
-            else:
-                assert len(
-                    self.output_lens
-                ) > 0, f"GPT-like models and enc-dec models must have output_lens!"
+        # BERT with small BS is very unstable. Try to avoid it.
+        if self.is_bert_like():
+            if self.runtime == "bench":
+                self.batch_sizes[
+                    0] = self.max_batch_size if self.max_batch_size > 0 else 1
+                print(f"batch_sizes: {self.batch_sizes}")
+            assert all(
+                [b >= 32 for b in self.batch_sizes]
+            ), f"BERT with small BS is very unstable! Please increase to at least 32."
 
-            # BERT with small BS is very unstable. Try to avoid it.
-            if self.is_bert_like():
-                if self.runtime == "trtllm-bench":
-                    self.batch_sizes[
-                        0] = self.max_batch_size if self.max_batch_size > 0 else 1
-                    print(f"batch_sizes: {self.batch_sizes}")
-                assert all(
-                    [b >= 32 for b in self.batch_sizes]
-                ), f"BERT with small BS is very unstable! Please increase to at least 32."
+        # Skip if not enough GPUs. TRTLLM_TOTAL_GPU_COUNT overrides
+        # auto-detection for multi-node setups.
+        total_gpus = int(os.environ["TRTLLM_TOTAL_GPU_COUNT"]
+                         ) if "TRTLLM_TOTAL_GPU_COUNT" in os.environ else None
+        if total_gpus is None:
+            try:
+                mpi_world_size = get_mpi_world_size()
+            except Exception:
+                mpi_world_size = 1
+            try:
+                device_count = get_device_count()
+            except Exception:
+                device_count = None
 
-            # GPT-350m and Bloom-560m with small BS are very unstable. Only run these small models with larger BS.
-            if self.model_name in ["gpt_350m", "bloom_560m"]:
-                assert all(
-                    [b >= 32 for b in self.batch_sizes]
-                ), f"gpt_350m and bloom_560m with small BS are very unstable! Please increase to at least 32."
+            total_gpus = device_count if mpi_world_size == 1 else mpi_world_size
+
+        if total_gpus is not None and self.num_gpus > total_gpus:
+            pytest.skip(
+                f"Test requires {self.num_gpus} GPUs but only {total_gpus} available"
+            )
 
     def get_model_family(self) -> str:
         """
@@ -833,6 +1015,36 @@ class PerfTestConfig:
         """
         return self.get_benchmark_type() == "enc_dec"
 
+    def get_fixed_dataset_sequence_length(self) -> int | None:
+        """Return the common total length when every dataset shape is fixed."""
+        if not self.output_lens:
+            return None
+
+        if len(self.input_lens) != len(self.output_lens):
+            return None
+
+        # LoRA data is generated with nonzero input/output length deviations.
+        if self.num_loras > 0:
+            return None
+
+        # These serve requests may terminate at EOS, add chat-template tokens,
+        # or include image tokens, so their configured text lengths are not
+        # fixed runtime lengths.
+        if self.runtime == "serve" and (self.model_name in SPEC_DEC_MODELS
+                                        or self.model_name in SERVE_IMAGE_MODELS
+                                        or self.model_name
+                                        in OPENAI_CHAT_BACKEND_MODELS):
+            return None
+
+        sequence_lengths = {
+            self.prefix_len + input_len + output_len
+            for input_len, output_len in zip(
+                self.input_lens, self.output_lens, strict=True)
+        }
+        if len(sequence_lengths) != 1:
+            return None
+        return sequence_lengths.pop()
+
 
 class MultiMetricPerfTest(AbstractPerfScriptTestClass):
     """
@@ -856,224 +1068,150 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         # This will store the currently running metric.
         self._current_metric = None
         self.lora_dirs = []
+        # This will store each test's result
+        self._test_results = {}
 
     def get_test_name(self) -> str:
         return str(self._config)
 
-    def set_runtime_configs(self, llm_root, working_dir,
-                            perf_cache_fpath) -> None:
-        if self._config.runtime == "cpp":
-            if not self._config.is_bert_like():
-                raise ValueError(
-                    f"Invalid config: '{self._config.runtime}' is only supported for bert-like models!"
-                )
-            benchmark_script = get_cpp_benchmark("bertBenchmark", llm_root)
-        elif self._config.runtime == "cppmanager":
-            benchmark_script = get_cpp_benchmark("gptManagerBenchmark",
-                                                 llm_root)
+    def _get_kv_cache_free_gpu_mem_fraction(self,
+                                            fraction: float | None = None
+                                            ) -> float:
+        """Return the KV cache fraction, capped on H100 for known OOM cases.
+
+        The cap leaves the test name, and thus its perf history, unchanged.
+        """
+        if fraction is None:
+            fraction = self._config.kv_cache_free_gpu_mem_fraction
+        lens = list(zip(self._config.input_lens, self._config.output_lens))
+        cap = None
+        if len(lens) == 1:
+            cap = _H100_KV_CACHE_FRACTION_CAPS.get(
+                (self._config.model_name, *lens[0]))
+        if cap is not None and cap < fraction and any(
+                "H100" in gpu for gpu in get_gpu_device_list()):
+            print_info(f"Capping kv_cache_free_gpu_mem_fraction {fraction} -> "
+                       f"{cap} for {self.get_test_name()} on H100.")
+            return cap
+        return fraction
+
+    def set_runtime_configs(self,
+                            llm_root,
+                            working_dir,
+                            output_dir,
+                            perf_cache_fpath,
+                            gpu_clock_lock=None) -> None:
+        if self._config.runtime == "serve":
+            benchmark_script = "trtllm-serve"
         elif self._config.runtime == "bench":
             benchmark_script = "trtllm-bench"
         else:
             raise RuntimeError(f"Invalid runtime {self._config.runtime}.")
-        allowed_configs = import_allowed_perf_config()
-        allowed_models = allowed_configs.get_allowed_models()
-        if self._config.runtime == "bench":
-            build_script = "trtllm-bench"
-        elif self._config.pp_size > 1 or self._config.model_name not in allowed_models:
-            build_script = "trtllm-build"
-        else:
-            # build.py is used to build engines for both python and cpp runtime
-            build_script = os.path.join(llm_root,
-                                        "tests/integration/defs/perf/build.py")
-        self._build_script = build_script
+
         self._benchmark_script = benchmark_script
         self._working_dir = working_dir
+        self._output_dir = output_dir
         self._perf_cache_fpath = perf_cache_fpath
         self._llm_root = llm_root
-
-    def get_convert_weights_command(self, model_dir, engine_dir) -> str:
-        """
-        Get the convert checkpoint command.
-        """
-        if "phi" in self._config.model_name:
-            example_name = "phi"
-        else:
-            example_name = "llama"
-
-        if self._config.quantization != "":
-            command, checkpoint_dir = quantize_data(
-                llm_venv=None,
-                example_root=os.path.join(get_llm_root(), "examples", "models",
-                                          "core", example_name),
-                model_dir=model_dir,
-                calib_dataset=os.path.join(llm_models_root(), "datasets",
-                                           "cnn_dailymail"),
-                dtype=self._config.data_type,
-                qformat=self._config.quantization,
-                tp_size=self._config.tp_size,
-                pp_size=self._config.pp_size,
-                quantize_dir=engine_dir)
-        else:
-            command, checkpoint_dir = convert_weights(
-                llm_venv=None,
-                example_root=os.path.join(get_llm_root(), "examples", "models",
-                                          "core", example_name),
-                cmodel_dir=engine_dir,
-                model=self._config.model_name,
-                model_path=model_dir,
-                tp_size=self._config.tp_size,
-                pp_size=self._config.pp_size,
-                data_type=self._config.data_type)
-        command = [f"python3"] + command
-
-        return command, checkpoint_dir
-
-    def get_convert_lora_weights_command(self, model_dir, engine_dir) -> str:
-        script = os.path.join(self._llm_root, "examples", "hf_lora_convert.py")
-        checkpoint_dir = os.path.join(engine_dir, "lora_cpp")
-        command = [
-            script, f"-i={model_dir}", "--storage-type=float16",
-            f"-o={checkpoint_dir}"
-        ]
-        command = [f"python3"] + command
-
-        return command, checkpoint_dir
-
-    def get_trtllm_build_command(self, engine_dir, checkpoint_dir) -> list:
-        build_cmd = [
-            self._build_script, f"--output_dir={engine_dir}",
-            f"--checkpoint_dir={checkpoint_dir}",
-            f"--workers={self._config.tp_size}",
-            f"--use_paged_context_fmha=enable", f"--monitor_memory",
-            f"--max_batch_size={self._config.max_batch_size}"
-        ]
-        # For Multiple Profiles
-        if self._config.multiple_profiles:
-            build_cmd.append(f"--multiple_profiles=enable")
-        else:
-            build_cmd.append(f"--multiple_profiles=disable")
-        num_beams = self._config.num_beams
-        if num_beams > 1:
-            build_cmd.append(f"--max_beam_width={num_beams}")
-        gpu_percent = self._config.gpu_weights_percent
-        if gpu_percent != -1:
-            build_cmd += [f"--weight_streaming"]
-        # For engine inspector
-        build_cmd.append("--profiling_verbosity=layer_names_only")
-        if self._config.num_loras > 0:
-            if "mixtral" in self._config.model_name:
-                build_cmd.append(f"--lora_plugin=auto")
-                build_cmd.append(f"--moe_plugin=auto")
-                build_cmd.append(f"--lora_target_modules")
-                build_cmd.append(f"attn_q")
-                build_cmd.append(f"attn_k")
-                build_cmd.append(f"attn_v")
-                build_cmd.append(f"attn_dense")
-                build_cmd.append(f"moe_h_to_4h")
-                build_cmd.append(f"moe_4h_to_h")
-                build_cmd.append(f"moe_gate")
-                build_cmd.append(f"moe_router")
-            elif "llama" in self._config.model_name:
-                build_cmd.append(f"--lora_plugin=float16")
-                build_cmd.append(f"--lora_target_modules")
-                build_cmd.append(f"attn_q")
-                build_cmd.append(f"attn_k")
-                build_cmd.append(f"attn_v")
-                build_cmd.append(f"attn_dense")
-                build_cmd.append(f"mlp_h_to_4h")
-                build_cmd.append(f"mlp_4h_to_h")
-                build_cmd.append(f"mlp_gate")
-        if TIMING_CACHE_DIR and not self._config.build_only:
-            timing_cache = os.path.join(TIMING_CACHE_DIR, "model.cache")
-            build_cmd.append(f"--input_timing_cache={timing_cache}")
-            build_cmd.append(f"--output_timing_cache={timing_cache}")
-        return build_cmd
+        self._gpu_clock_lock = gpu_clock_lock
 
     def get_trtllm_bench_model(self):
-        model_dir = ""
-        if self._config.model_name in MODEL_PATH_DICT.keys():
-            model_dir = os.path.join(llm_models_root(),
-                                     MODEL_PATH_DICT[self._config.model_name])
-        elif self._config.model_name in HF_MODEL_PATH.keys():
-            model_dir = os.path.join(
-                llm_models_root(),
-                MODEL_PATH_DICT[self._config.model_name.split('_hf')[0]])
+        model_dir = get_model_dir(self._config.model_name)
+        if self._config.model_name == "glm_5.3_flash_nvfp4_mtp_bf16_kv":
+            return self._prepare_bf16_kv_checkpoint(model_dir)
         return model_dir
 
-    def get_trtllm_bench_build_command(self, engine_dir) -> list:
-        model_dir = self.get_trtllm_bench_model()
-        if model_dir == "":
-            pytest.skip("Model Name is not supported by trtllm-bench")
-        model_name = self._config.model_name
-        if not model_name.endswith("_hf"):
-            model_name = model_name + "_hf"
-        hf_model_name = HF_MODEL_PATH.get(model_name, "")
-        build_cmd = [
-            self._build_script, f"--log_level=info",
-            f"--workspace={engine_dir}", f"--model={hf_model_name}",
-            f"--model_path={model_dir}", "build",
-            f"--tp_size={self._config.tp_size}",
-            f"--pp_size={self._config.pp_size}"
-        ]
-        max_seq_len = max(self._config.input_lens) + max(
-            self._config.output_lens)
-        build_cmd.append(f"--max_seq_len={max_seq_len}")
-        # Add max_batch_size and max_num_tokens to ensure build matches runtime configuration
-        # Note: trtllm-bench requires both to be specified together (option group constraint)
-        assert self._config.max_batch_size > 0, f"max_batch_size must be > 0, got {self._config.max_batch_size}"
-        assert self._config.max_num_tokens > 0, f"max_num_tokens must be > 0, got {self._config.max_num_tokens}"
-        build_cmd.append(f"--max_batch_size={self._config.max_batch_size}")
-        build_cmd.append(f"--max_num_tokens={self._config.max_num_tokens}")
-        if self._config.quantization:
-            build_cmd.append(
-                f"--quantization={self._config.quantization.upper()}")
-        if self._config.model_name in TRUST_REMOTE_CODE_MODELS:
-            build_cmd.append(f"--trust_remote_code=True")
-        return build_cmd
+    def _prepare_bf16_kv_checkpoint(self, model_dir: str) -> str:
+        """Keep checkpoint weight quantization while disabling KV quantization.
 
-    def get_benchmark_build_command(self, engine_dir) -> list:
-        mode_flag = self._config.mode.replace("_", "-")
-        build_cmd = [
-            self._build_script, f"--model={self._config.model_name}",
-            "--log_level=info", f"--mode={mode_flag}",
-            f"--dtype={self._config.data_type}", f"--output_dir={engine_dir}",
-            "--monitor_memory"
-        ]
-        if self._config.quantization != "":
-            build_cmd.append(f"--quantization={self._config.quantization}")
-        num_beams = self._config.num_beams
-        if num_beams > 1:
-            build_cmd.append(f"--max_beam_width={num_beams}")
-        gpu_percent = self._config.gpu_weights_percent
-        if gpu_percent != -1:
-            build_cmd += [f"--weight_streaming"]
-        if self._config.max_batch_size > 0:
-            build_cmd.append(f"--max_batch_size={self._config.max_batch_size}")
+        The shared GLM export declares FP8 KV. The loader's ``auto`` preserves
+        that metadata and it rejects an explicit ``bfloat16`` override. Use a
+        workspace-local view with amended JSON metadata and symlinked weights.
+        """
 
-        # For performance data stability, set opt_num_token/opt_batch_size to 8 when max batch size is greater than 8.
-        # The script will use the settings from allow_configs.py if max_batch_size is set to 0,
-        # opt_num_token/opt_batch_size is also necessary for stability.
-        if self._config.max_batch_size > 8 or self._config.max_batch_size == 0:
-            if self._config.mode in ["plugin_ifb", "plugin", 'ootb_except_mha']:
-                build_cmd.append("--opt_num_tokens=8")
-            else:
-                build_cmd.append("--opt_batch_size=8")
-        # For Multiple Profiles
-        if self._config.multiple_profiles:
-            build_cmd.append("--multiple_profiles")
-        # For engine inspector
-        build_cmd.append("--profiling_verbosity=layer_names_only")
-        if TIMING_CACHE_DIR and not self._config.build_only:
-            timing_cache = os.path.join(TIMING_CACHE_DIR, "model.cache")
-            build_cmd.append(f"--input_timing_cache={timing_cache}")
-            build_cmd.append(f"--output_timing_cache={timing_cache}")
-        return build_cmd
+        def clear_kv_quantization(config: dict) -> None:
+            for key, value in config.items():
+                if key in {"kv_cache_quant_algo", "kv_cache_scheme"}:
+                    config[key] = None
+                elif isinstance(value, dict):
+                    clear_kv_quantization(value)
+                elif isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, dict):
+                            clear_kv_quantization(item)
+
+        checkpoint = os.path.join(self._get_engine_dir(), "bf16-kv-model")
+        os.makedirs(checkpoint, exist_ok=True)
+        for name in os.listdir(model_dir):
+            source = os.path.join(model_dir, name)
+            destination = os.path.join(checkpoint, name)
+            if name in {
+                    "config.json", "hf_quant_config.json", "quant_cfg.json"
+            }:
+                with open(source) as f:
+                    config = json.load(f)
+                if name == "config.json":
+                    dtype = config.get("dtype", config.get("torch_dtype"))
+                    if dtype not in {"bfloat16", "bf16"}:
+                        raise ValueError(
+                            "The GLM BF16-KV recipe requires a BF16 checkpoint; "
+                            f"found dtype={dtype!r}")
+                clear_kv_quantization(config)
+                with open(destination, "w") as f:
+                    json.dump(config, f)
+            elif not os.path.lexists(destination):
+                os.symlink(os.path.abspath(source), destination)
+        return checkpoint
+
+    def _get_model_yaml_config(self) -> dict:
+        config = get_model_yaml_config(self._config.to_string(),
+                                       lora_dirs=self.lora_dirs)
+        for option, attribute, section, key in _launch_options_in(config):
+            if option in self._config.explicit_options:
+                section[key] = getattr(self._config, attribute)
+        if 'kv_cache_dtype' in self._config.explicit_options:
+            config.setdefault('kv_cache_config',
+                              {})['dtype'] = self._config.kv_cache_dtype
+        if self._config.moe_backend is not None:
+            config.setdefault('moe_config',
+                              {})['backend'] = self._config.moe_backend
+        uses_pytorch_backend = (self._config.runtime == "serve"
+                                or self._config.backend == "pytorch")
+        fixed_sequence_length = self._config.get_fixed_dataset_sequence_length()
+        if not uses_pytorch_backend or fixed_sequence_length is None:
+            return config
+
+        kv_cache_config = config.get('kv_cache_config')
+        if kv_cache_config is not None and 'avg_seq_len' in kv_cache_config:
+            return config
+
+        configured_max_seq_len = config.get('max_seq_len')
+        if configured_max_seq_len is not None:
+            fixed_sequence_length = min(fixed_sequence_length,
+                                        int(configured_max_seq_len))
+
+        # Perf definitions are sometimes reused with an older wheel during
+        # release walkbacks and bisection. Do not pass a field that its strict
+        # KvCacheConfig schema does not recognize.
+        try:
+            from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+        except ImportError:
+            return config
+        kv_cache_fields = getattr(KvCacheConfig, 'model_fields', None)
+        if kv_cache_fields is None:
+            kv_cache_fields = getattr(KvCacheConfig, '__fields__', {})
+        if 'avg_seq_len' not in kv_cache_fields:
+            return config
+
+        if kv_cache_config is None:
+            kv_cache_config = {}
+            config['kv_cache_config'] = kv_cache_config
+        kv_cache_config.setdefault('avg_seq_len', fixed_sequence_length)
+        return config
 
     def get_prepare_data_command(self, engine_dir, input_len,
                                  output_len) -> list:
         data_cmd = []
-        prepare_data_script = os.path.join(self._llm_root, "benchmarks", "cpp",
-                                           "prepare_dataset.py")
 
         if self._config.model_name in MODEL_PATH_DICT.keys():
             tokenizer_dir = os.path.join(
@@ -1081,10 +1219,11 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         elif self._config.model_name in HF_MODEL_PATH.keys():
             tokenizer_dir = HF_MODEL_PATH[self._config.model_name]
         else:
-            tokenizer_dir = os.path.join(llm_models_root(), "llama-models",
-                                         "llama-7b-hf")
+            tokenizer_dir = os.path.join(llm_models_root(), "Qwen3",
+                                         "Qwen3-0.6B")
         if not os.path.exists(engine_dir):
             os.makedirs(engine_dir, exist_ok=True)
+
         if self._config.num_loras > 0:
             istdev = 16
             ostdev = 24
@@ -1102,44 +1241,35 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                             llm_models_root(), actual_lora_path)
                 lora_dir = os.path.join(engine_dir, "loras")
                 data_cmd += [f"mkdir -p {lora_dir}", ";"]
-                if len(actual_lora_paths) != nloras:
+                if len(actual_lora_paths) < nloras:
+                    # Replicate paths cyclically to match the requested count
+                    actual_lora_paths = [
+                        actual_lora_paths[i % len(actual_lora_paths)]
+                        for i in range(nloras)
+                    ]
+                elif len(actual_lora_paths) > nloras:
                     raise ValueError(
-                        f"Number of LoRA paths ({len(actual_lora_paths)}) does not match requested number of LoRAs ({nloras})"
+                        f"Number of LoRA paths ({len(actual_lora_paths)}) exceeds requested number of LoRAs ({nloras})"
                     )
                 for i, lora_path in enumerate(actual_lora_paths):
                     self.lora_dirs.append(f"{lora_dir}/{i}")
                     data_cmd += [f"ln -sf {lora_path} {lora_dir}/{i}", ";"]
                 data_cmd += [
-                    "python3", prepare_data_script, f"--stdout",
+                    "trtllm-bench",
+                    f"--model={tokenizer_dir}",
+                    "prepare-dataset",
+                    "--output",
+                    f"{dataset_path}",
                     f"--rand-task-id 0 {nloras-1}",
-                    f"--tokenizer={tokenizer_dir}", f"--lora-dir={lora_dir}",
+                    f"--lora-dir={lora_dir}",
+                ]
+                if self._config.model_name in TRUST_REMOTE_CODE_MODELS:
+                    data_cmd += ["--trust-remote-code"]
+                data_cmd += [
                     f"token-norm-dist",
                     f"--num-requests={self._config.num_reqs}",
                     f"--input-mean={input_len}", f"--output-mean={output_len}",
-                    f"--input-stdev={istdev}", f"--output-stdev={ostdev}",
-                    f" > {dataset_path}"
-                ]
-            elif self._config.backend == "cppmanager":
-                data_cmd += [
-                    "python3", prepare_data_script, f"--stdout",
-                    f"--rand-task-id 0 {nloras-1}",
-                    f"--tokenizer={tokenizer_dir}", f"token-norm-dist",
-                    f"--num-requests={self._config.num_reqs}",
-                    f"--input-mean={input_len}", f"--output-mean={output_len}",
-                    f"--input-stdev={istdev}", f"--output-stdev={ostdev}",
-                    f" > {dataset_path}"
-                ]
-                # generate LoRA weights for C++ runtime
-                # the lora_dir is $engine_dir/loras. This is populated by the convert_lora_cmd executed before this.
-                # The generate_rand_loras.py will create random lora weights to $engine_dir/lora_cpp.
-                generate_rand_lora_script = os.path.join(
-                    self._llm_root, "benchmarks", "cpp", "utils",
-                    "generate_rand_loras.py")
-                checkpoint_dir = os.path.join(engine_dir, "lora_cpp")
-                data_cmd += [
-                    "python3", generate_rand_lora_script, checkpoint_dir,
-                    lora_dir,
-                    str(nloras)
+                    f"--input-stdev={istdev}", f"--output-stdev={ostdev}"
                 ]
 
             else:
@@ -1150,108 +1280,62 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
             istdev = 0
             ostdev = 0
             dataset_path = os.path.join(engine_dir, "synthetic_data.json")
-            if self._build_script == 'trtllm-bench':
+            if self._config.runtime == "bench":
                 data_cmd += [
-                    "python3", prepare_data_script, "--stdout",
-                    f"--tokenizer={tokenizer_dir}", f"token-norm-dist",
-                    f"--num-requests={self._config.num_reqs}",
-                    f"--input-mean={input_len}", f"--output-mean={output_len}",
-                    f"--input-stdev={istdev}", f"--output-stdev={ostdev}",
-                    f" > {dataset_path}"
+                    "trtllm-bench",
+                    f"--model={tokenizer_dir}",
+                    "prepare-dataset",
+                    "--output",
+                    f"{dataset_path}",
                 ]
-            else:
+                if self._config.model_name in TRUST_REMOTE_CODE_MODELS:
+                    data_cmd += ["--trust-remote-code"]
                 data_cmd += [
-                    "python3", prepare_data_script, f"--output={dataset_path}",
-                    f"--tokenizer={tokenizer_dir}", f"token-norm-dist",
+                    "token-norm-dist",
                     f"--num-requests={self._config.num_reqs}",
                     f"--input-mean={input_len}", f"--output-mean={output_len}",
                     f"--input-stdev={istdev}", f"--output-stdev={ostdev}"
                 ]
+            else:
+                raise RuntimeError(
+                    f"Unsupported runtime {self._config.runtime} for "
+                    "dataset preparation.")
 
         return data_cmd
 
-    def get_python_runtime_benchmark_command(self, engine_dir, bs, input_len,
-                                             output_len):
-        benchmark_cmd = [
-            self._benchmark_script,
-        ]
-        if self._config.is_bert_like():
-            model = "enc"
-            benchmark_cmd.append(f"--engine_dir={engine_dir}")
-        elif self._config.is_enc_dec():
-            model = "enc-dec"
-            benchmark_cmd.append(
-                f"--encoder_engine_dir={os.path.join(engine_dir, 'encoder')}")
-            benchmark_cmd.append(
-                f"--decoder_engine_dir={os.path.join(engine_dir, 'decoder')}")
+    def _get_bench_warmup_requests(self) -> int:
+        """Return trtllm-bench's --warmup for this case, or 0 for its default.
 
-        else:
-            model = "dec"
-            benchmark_cmd.append(f"--engine_dir={engine_dir}")
-        benchmark_cmd.append(f"--model={model}")
-        benchmark_cmd += [f"--batch_size={bs}"]
-        # Use 3 warm-up runs and minimum of 10 actual runs and minimum of 10 seconds for now.
-        benchmark_cmd += [f"--warm_up=3", f"--num_runs=10", f"--duration=10"]
-        benchmark_cmd += [f"--dtype={self._config.data_type}"]
-        if self._config.is_bert_like():
-            benchmark_cmd.append(f"--input_len={input_len}")
-        else:
-            benchmark_cmd.append(f"--input_output_len={input_len},{output_len}")
-        # Weight streaming don't support CUDA Graph for now.
-        gpu_percent = self._config.gpu_weights_percent
-        if gpu_percent == -1:
-            benchmark_cmd.append(f"--enable_cuda_graph")
-        return benchmark_cmd
-
-    def get_gpt_session_runtime_benchmark_command(self, engine_dir, bs,
-                                                  input_len, output_len):
-        benchmark_cmd = [
-            self._benchmark_script,
-            # This is required to get context GPU info
-            f"--log_level=info",
-        ]
-        benchmark_cmd.append(f"--engine_dir={engine_dir}")
-        if self._config.is_bert_like():
-            benchmark_cmd.append(f"--model={self._config.model_name}")
-        num_beams = self._config.num_beams
-        if num_beams > 1:
-            benchmark_cmd.append(f"--beam_width={num_beams}")
-        gpu_percent = self._config.gpu_weights_percent
-        if gpu_percent != -1:
-            benchmark_cmd.append(f"--gpu_weights_percent={gpu_percent}")
-        benchmark_cmd += [f"--batch_size={bs}"]
-        # Use 3 warm-up runs and minimum of 10 actual runs and minimum of 10 seconds for now.
-        benchmark_cmd += [f"--warm_up=3", f"--num_runs=10", f"--duration=10"]
-        if not self._config.is_bert_like() and not self._config.is_enc_dec(
-        ) and not self._config.is_mamba_family() and self._config.num_gpus < 8:
-            # Dump layer information and per-layer profile
-            benchmark_cmd += ["--dump_layer_info", "--dump_profile"]
-
-        # For GPT Models and enc-dec Models
-        if not self._config.is_bert_like():
-            benchmark_cmd.append(f"--input_output_len={input_len},{output_len}")
-            # Weight streaming don't support CUDA Graph for now.
-            # MoE OOTB doesn't support CUDA Graph
-            gpu_percent = self._config.gpu_weights_percent
-            if gpu_percent == -1 and not (self._config.is_moe_family()
-                                          and self._config.mode
-                                          in ['ootb', 'ootb_except_mha']):
-                benchmark_cmd.append(f"--enable_cuda_graph")
-        # For BERT Models:
-        else:
-            benchmark_cmd.append(f"--input_len={input_len}")
-        return benchmark_cmd
+        trtllm-bench runs these requests in its own process before the measured
+        ones, at the same concurrency, and reports none of them. With the warmup
+        pass on, they are one wave of the measured traffic (see warmup_pass.py),
+        and never fewer than without it. They are drawn from the measured
+        dataset, though, so a case whose config reuses KV cache blocks keeps the
+        fewer requests it has without the pass: otherwise its measured requests
+        would hit the warmup's cached prefixes.
+        """
+        without_pass = 2 * self._config.num_gpus if self._config.num_gpus > 1 else 0
+        if not warmup_pass_enabled():
+            return without_pass
+        kv_cache_config = self._get_model_yaml_config().get(
+            'kv_cache_config') or {}
+        if kv_cache_config.get('enable_block_reuse'):
+            return without_pass
+        wave = one_wave_requests(self._config.concurrency,
+                                 self._config.num_reqs,
+                                 self._config.max_batch_size)
+        return max(without_pass or TRTLLM_BENCH_DEFAULT_WARMUP, wave)
 
     def get_trtllm_bench_command(self, engine_dir):
         model_dir = self.get_trtllm_bench_model()
         model_name = self._config.model_name
         dataset_path = os.path.join(engine_dir, "synthetic_data.json")
         report_path = os.path.join(engine_dir, "report.json")
+        # Legacy "<name>_hf" label; weights load from --model_path.
         if not model_name.endswith("_hf"):
             model_name = model_name + "_hf"
-        hf_model_name = HF_MODEL_PATH.get(model_name, "")
         tp_pp_str = f"tp_{self._config.tp_size}_pp_{self._config.pp_size}"
-        engine_dir = os.path.join(engine_dir, hf_model_name, tp_pp_str)
+        engine_dir = os.path.join(engine_dir, tp_pp_str)
         benchmark_cmd = [
             self._benchmark_script,
             f"--model={model_name}",
@@ -1261,14 +1345,9 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
             f"--max_batch_size={self._config.max_batch_size}",
             f"--max_num_tokens={self._config.max_num_tokens}",
             f"--report_json={report_path}",
-            f"--kv_cache_free_gpu_mem_fraction={self._config.kv_cache_free_gpu_mem_fraction}",
+            f"--kv_cache_free_gpu_mem_fraction={self._get_kv_cache_free_gpu_mem_fraction()}",
         ]
-        if self._config.backend != "pytorch":
-            benchmark_cmd += [
-                f"--backend=tensorrt", f"--engine_dir={engine_dir}"
-            ]
-        else:
-            benchmark_cmd += ["--backend=pytorch"]
+        benchmark_cmd += [f"--backend={self._config.backend}"]
         if self._config.num_reqs > 0:
             benchmark_cmd += [f"--num_requests={self._config.num_reqs}"]
         if self._config.concurrency != -1:
@@ -1281,129 +1360,483 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
             benchmark_cmd += [f"--pp={self._config.pp_size}"]
         if self._config.streaming == "streaming":
             benchmark_cmd += [f"--streaming"]
-        #use default yaml config
+        warmup_requests = self._get_bench_warmup_requests()
+        if warmup_requests:
+            benchmark_cmd += [f"--warmup={warmup_requests}"]
+
+        # Add extra-llm-api-config.yml for the PyTorch backend.
         if self._config.backend == "pytorch":
-            import yaml
             pytorch_config_path = os.path.join(engine_dir,
                                                "extra-llm-api-config.yml")
             if not os.path.exists(pytorch_config_path):
                 os.makedirs(os.path.dirname(pytorch_config_path), exist_ok=True)
-            config = get_model_yaml_config(self._config.to_string(),
-                                           lora_dirs=self.lora_dirs)
-            print_info(f"pytorch model config: {config}")
-            with open(pytorch_config_path, 'w') as f:
-                yaml.dump(config, f, default_flow_style=False)
-            benchmark_cmd += [f"--extra_llm_api_options={pytorch_config_path}"]
+            config = self._get_model_yaml_config()
+            if config:
+                print_info(f"PyTorch model config: {config}")
+                with open(pytorch_config_path, 'w') as f:
+                    yaml.dump(config, f, default_flow_style=False)
+                benchmark_cmd += [f"--config={pytorch_config_path}"]
+                # Throughput initializes the dataset tokenizer before loading YAML.
+                if config.get('custom_tokenizer') is not None:
+                    benchmark_cmd += [
+                        f"--custom_tokenizer={config['custom_tokenizer']}"
+                    ]
+                # If guided_decoding_backend is set, we need to initialize tokenizer
+                if config.get('guided_decoding_backend') is not None:
+                    benchmark_cmd += ["--no_skip_tokenizer_init"]
+        # for sampler options
+        sampler_options_path = os.path.join(engine_dir, "sampler_options.yml")
+        if not os.path.exists(sampler_options_path):
+            os.makedirs(os.path.dirname(sampler_options_path), exist_ok=True)
+        sampler_config = get_sampler_options_config(self._config.to_string())
+        if sampler_config:
+            print_info(f"sampler options config: {sampler_config}")
+            with open(sampler_options_path, 'w') as f:
+                yaml.dump(sampler_config, f, default_flow_style=False)
+            benchmark_cmd += [f"--sampler_options={sampler_options_path}"]
         return benchmark_cmd
 
-    def get_gpt_manager_runtime_benchmark_command(self, engine_dir, bs,
-                                                  input_len):
-        benchmark_cmd = [
-            self._benchmark_script,
-            # This is required to get context GPU info
-            f"--log_level=info",
+    def get_trtllm_serve_server_command(self, engine_dir):
+        model_dir = self.get_trtllm_bench_model()
+        if model_dir == "":
+            pytest.skip("Model Name is not supported by trtllm-serve")
+        server_cmd = [
+            "trtllm-serve",
+            model_dir,
+            "--backend",
+            "pytorch",
         ]
-        if self._config.is_enc_dec():
-            benchmark_cmd.append(
-                f"--encoder_engine_dir={os.path.join(engine_dir, 'encoder')}")
-            benchmark_cmd.append(
-                f"--decoder_engine_dir={os.path.join(engine_dir, 'decoder')}")
-        else:
-            benchmark_cmd.append(f"--engine_dir={engine_dir}")
 
-        num_beams = self._config.num_beams
-        if num_beams > 1:
-            benchmark_cmd.append(f"--beam_width={num_beams}")
-        gpu_percent = self._config.gpu_weights_percent
-        if gpu_percent != -1:
-            benchmark_cmd.append(f"--gpu_weights_percent={gpu_percent}")
-        if self._config.num_loras > 0:
-            nloras = self._config.num_loras
-            dataset_path = os.path.join(engine_dir,
-                                        f"token-norm-dist-lora-{nloras}.json")
-            lora_dir = os.path.join(engine_dir, f"loras")
+        config = self._get_model_yaml_config()
+        serve_config = config or {}
+        serve_config.setdefault('max_batch_size', self._config.max_batch_size)
+        serve_config.setdefault('max_num_tokens', self._config.max_num_tokens)
+        kv_cache_cfg = serve_config.setdefault('kv_cache_config', {})
+        fraction = self._get_kv_cache_free_gpu_mem_fraction(
+            kv_cache_cfg.get('free_gpu_memory_fraction'))
+        kv_cache_cfg['free_gpu_memory_fraction'] = fraction
+        if self._config.tp_size > 1:
+            serve_config.setdefault('tensor_parallel_size',
+                                    self._config.tp_size)
+        if self._config.pp_size > 1:
+            serve_config.setdefault('pipeline_parallel_size',
+                                    self._config.pp_size)
+        if self._config.ep_size is not None:
+            serve_config.setdefault('moe_expert_parallel_size',
+                                    self._config.ep_size)
+        if self._config.model_name in TRUST_REMOTE_CODE_MODELS:
+            serve_config.setdefault('trust_remote_code', True)
 
-            eos_id = 2
-            num_layers = 32 if "mixtral" in self._config.model_name else 40
-            num_lora_mods = 8 if "mixtral" in self._config.model_name else 7
-            max_lora_rank = 64
-            benchmark_cmd += [f"--lora_host_cache_bytes=8589934592"]
-            benchmark_cmd += [
-                f"--lora_num_device_mod_layers={32 * num_layers * num_lora_mods * max_lora_rank}"
+        config_path = os.path.join(engine_dir, "extra-llm-api-config.yml")
+        os.makedirs(os.path.dirname(config_path), exist_ok=True)
+        with open(config_path, 'w') as f:
+            yaml.dump(serve_config, f, default_flow_style=False)
+        server_cmd += ["--config", config_path]
+
+        if self._config.model_name in NEMOTRON_SUPER_MODELS:
+            server_cmd += [
+                "--reasoning_parser", "nano-v3", "--tool_parser", "qwen3_coder"
             ]
-            benchmark_cmd += [f"--eos_id={eos_id}"]
-            benchmark_cmd += [f"--lora_dir={lora_dir}"]
-        else:
-            dataset_path = os.path.join(engine_dir, "synthetic_data.json")
-        benchmark_cmd += [f"--dataset={dataset_path}"]
-        # API Type is executor
-        if self._config.api == "exe":
-            benchmark_cmd += [f"--api=executor"]
-        if self._config.mode == "plugin_ifb":
-            benchmark_cmd += [
-                f"--type=UIFB"
-            ] if self._config.is_mamba_family() else ["--type=IFB"]
-        else:
-            benchmark_cmd += [f"--type=V1"]
-        if self._config.streaming == "streaming":
-            benchmark_cmd += [f"--streaming"]
-            benchmark_cmd += [f"--scheduler_policy=max_utilization"]
-        if self._config.static_batching == "static_batching":
-            benchmark_cmd += [f"--static_emulated_batch_size={bs}"]
-        if self._config.concurrency != -1:
-            benchmark_cmd += [f"--concurrency={self._config.concurrency}"]
 
-        return benchmark_cmd
+        return server_cmd
+
+    def generate_trtllm_custom_dataset(self,
+                                       dst_dataset_path: str,
+                                       input_len: int,
+                                       output_len: int,
+                                       dataset_source: str,
+                                       num_requests: Optional[int] = None,
+                                       skip_requests: int = 0):
+        """Write a real-text dataset with target-length prompts.
+
+        Args:
+            num_requests: Samples to write; the case's request count if None.
+            skip_requests: Leading usable articles to skip, so that another
+                file can hold prompts this one does not.
+        """
+        # Currently only support cnn_dailymail dataset source.
+        if dataset_source != "cnn_dailymail":
+            raise ValueError(
+                f"Unsupported real dataset source: {dataset_source}. "
+                "Only 'cnn_dailymail' is supported.")
+        from datasets import load_dataset
+        from transformers import AutoTokenizer
+
+        model_dir = self.get_trtllm_bench_model()
+        model_config = self._get_model_yaml_config()
+        custom_tokenizer = model_config.get('custom_tokenizer')
+        trust_remote_code = self._config.model_name in TRUST_REMOTE_CODE_MODELS
+        if custom_tokenizer:
+            from tensorrt_llm.tokenizer import load_custom_tokenizer
+            tokenizer = load_custom_tokenizer(
+                custom_tokenizer,
+                model_dir,
+                trust_remote_code=trust_remote_code)
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(
+                model_dir, trust_remote_code=trust_remote_code)
+        dataset = load_dataset(os.path.join(llm_models_root(), "datasets",
+                                            "cnn_dailymail"),
+                               "3.0.0",
+                               split="validation",
+                               streaming=True,
+                               trust_remote_code=True)
+        if not os.path.exists(os.path.dirname(dst_dataset_path)):
+            os.makedirs(os.path.dirname(dst_dataset_path), exist_ok=True)
+
+        num_reqs = self._config.num_reqs if num_requests is None else num_requests
+        req_count = 0
+        num_skipped = 0
+        with open(dst_dataset_path, "w", encoding="utf-8") as f:
+            for req in dataset:
+                article = req.get("article")
+                if not article:
+                    continue
+
+                prompt = f"Summarize: {article}"
+                prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
+                if input_len > 0:
+                    if not prompt_ids:
+                        continue
+                    if len(prompt_ids) < input_len:
+                        # Extend short articles to the target token-ID length.
+                        repeats = (input_len + len(prompt_ids) -
+                                   1) // len(prompt_ids)
+                        prompt_ids = (prompt_ids * repeats)[:input_len]
+                    elif len(prompt_ids) > input_len:
+                        prompt_ids = prompt_ids[:input_len]
+                if num_skipped < skip_requests:
+                    num_skipped += 1
+                    continue
+                prompt_text = tokenizer.decode(prompt_ids,
+                                               skip_special_tokens=False)
+                if self._config.model_name in DEEPSEEK_V41_MODELS:
+                    prompt_text = tokenizer.apply_chat_template(
+                        [{
+                            "role": "user",
+                            "content": prompt_text
+                        }],
+                        tokenize=False,
+                        enable_thinking=False,
+                        add_generation_prompt=True,
+                    )
+
+                # Count the final text after decoding and any template rendering.
+                prompt_ids = tokenizer.encode(prompt_text,
+                                              add_special_tokens=False)
+                if self._config.model_name in DEEPSEEK_V41_MODELS:
+                    max_seq_len = model_config['max_seq_len']
+                    if len(prompt_ids) + output_len > max_seq_len:
+                        raise ValueError(
+                            "Rendered V4.1 prompt and output cap exceed max_seq_len"
+                        )
+
+                sample = {
+                    "input": {
+                        "messages": [{
+                            "role": "system",
+                            "content": ""
+                        }, {
+                            "role": "user",
+                            "content": prompt_text
+                        }],
+                        "max_tokens":
+                        int(output_len),
+                        "num_tokens":
+                        len(prompt_ids),
+                    }
+                }
+                f.write(json.dumps(sample, ensure_ascii=False) + "\n")
+                req_count += 1
+                if req_count >= num_reqs:
+                    break
+
+        if req_count < num_reqs:
+            raise NotEnoughSamplesError(
+                f"Cannot sample enough requests from cnn_dailymail: requested={num_reqs}, sampled={req_count}"
+            )
+        print_info(f"Generated {req_count} samples from {dataset_source} to "
+                   f"{dst_dataset_path}")
+
+    def get_trtllm_serve_client_command(self,
+                                        engine_dir,
+                                        input_len,
+                                        output_len,
+                                        real_dataset_path: str = ""):
+        model_dir = self.get_trtllm_bench_model()
+        if self._config.model_name == "muse_spark_open_nvfp4_agentx":
+            return [
+                "env",
+                "AGENTX_DURATION=3600",
+                # Cover warmup, benchmark grace, and dataset preparation.
+                "AGENTX_TIMEOUT_GRACE=2400",
+                "AGENTX_MAX_CTX=1048576",
+                "AGENTX_WARMUP_PER_LANE=10",
+                "AGENTX_EXTRA_ARGS=--benchmark-grace-period 30 "
+                "--warmup-grace-period 1800 --num-dataset-entries 393",
+                "python",
+                os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "agentx_client.py"),
+                "--model",
+                model_dir,
+                "--concurrency",
+                str(self._config.concurrency),
+                "--dataset",
+                "semianalysis_cc_traces_weka_062126",
+                "--artifact-dir",
+                os.path.join(self._output_dir, "agentx"),
+            ]
+        client_cmd = [
+            "python",
+            "-m",
+            "tensorrt_llm.serve.scripts.benchmark_serving",
+            "--model",
+            model_dir,
+            "--tokenizer",
+            model_dir,
+            "--num-prompts",
+            str(self._config.num_reqs),
+            "--tokenize-on-client",
+            "--no-test-input",
+            "--percentile-metrics",
+            "ttft,tpot,itl,e2el",
+        ]
+        custom_tokenizer = self._get_model_yaml_config().get('custom_tokenizer')
+        if custom_tokenizer:
+            client_cmd += ["--custom-tokenizer", custom_tokenizer]
+        if self._config.model_name in DEEPSEEK_V41_MODELS:
+            client_cmd += [
+                "--save-result",
+                "--save-detailed",
+                "--result-dir",
+                engine_dir,
+                "--result-filename",
+                f"result_{input_len}_{output_len}.json",
+            ]
+        # --ignore-eos must be off for spec-decoding models: forcing generation
+        # past EOS produces unstable acceptance rates.
+        if self._config.model_name not in SPEC_DEC_MODELS:
+            client_cmd.append("--ignore-eos")
+        if self._config.model_name in OPENAI_CHAT_BACKEND_MODELS:
+            client_cmd += ["--backend", "openai-chat"]
+        if real_dataset_path:
+            client_cmd += [
+                "--dataset-name",
+                "trtllm_custom",
+                "--dataset-path",
+                real_dataset_path,
+            ]
+        elif self._config.model_name in SERVE_IMAGE_MODELS:
+            width, height, num_images = SERVE_IMAGE_MODELS[
+                self._config.model_name]
+            client_cmd += [
+                "--dataset-name",
+                "random_image",
+                "--random-ids",
+                "--random-input-len",
+                str(input_len),
+                "--random-output-len",
+                str(output_len),
+                "--random-range-ratio",
+                "0.0",
+                "--random-image-width",
+                str(width),
+                "--random-image-height",
+                str(height),
+                "--random-num-images",
+                str(num_images),
+            ]
+        else:
+            client_cmd += [
+                "--dataset-name",
+                "random",
+                "--random-ids",
+                "--random-input-len",
+                str(input_len),
+                "--random-output-len",
+                str(output_len),
+                "--random-range-ratio",
+                "0.0",
+            ]
+            if self._config.prefix_len > 0:
+                client_cmd += [
+                    "--random-prefix-len",
+                    str(self._config.prefix_len)
+                ]
+        if self._config.concurrency != -1:
+            client_cmd += ["--max-concurrency", str(self._config.concurrency)]
+        if self._config.streaming == "streaming":
+            pass  # streaming is default
+        else:
+            client_cmd += ["--non-streaming"]
+        if self._config.model_name in TRUST_REMOTE_CODE_MODELS:
+            client_cmd += ["--trust-remote-code"]
+        return client_cmd
+
+    def _get_serve_warmup_pass(self, engine_dir: str, input_len: int,
+                               output_len: int,
+                               client_cmd: List[str]) -> Optional[WarmupPass]:
+        """Return the warmup pass before a serve client, or None; see warmup_pass.py.
+
+        A real-text client gets a prompt file of its own, with the articles
+        after the measured ones. The measured file holds exactly the measured
+        prompts, so another shuffle of it would resend them, and KV cache block
+        reuse would then serve their prefixes to the measured requests. If the
+        source has no articles to spare, the client gets no pass.
+        """
+        if self._config.model_name == "muse_spark_open_nvfp4_agentx":
+            # AgentX owns the scenario warmup and measured duration.
+            return None
+        if not warmup_pass_enabled():
+            return None
+        num_requests = one_wave_requests(self._config.concurrency,
+                                         self._config.num_reqs,
+                                         self._config.max_batch_size)
+        if num_requests < 1:
+            return None
+        dataset_source = SPEC_DEC_REAL_DATASET_MODELS.get(
+            self._config.model_name)
+        if dataset_source is not None:
+            warmup_dataset_path = os.path.join(
+                engine_dir,
+                f"dataset_custom_{input_len}_{output_len}_warmup_pass.jsonl")
+            try:
+                self.generate_trtllm_custom_dataset(
+                    warmup_dataset_path,
+                    input_len,
+                    output_len,
+                    dataset_source=dataset_source,
+                    num_requests=num_requests,
+                    skip_requests=self._config.num_reqs)
+            except NotEnoughSamplesError as error:
+                print_warning(
+                    f"Warmup pass: none for this client, since {dataset_source} "
+                    f"has no {num_requests} articles to spare after the "
+                    f"{self._config.num_reqs} measured ones: {error}")
+                return None
+            client_cmd = self.get_trtllm_serve_client_command(
+                engine_dir,
+                input_len,
+                output_len,
+                real_dataset_path=warmup_dataset_path)
+        return WarmupPass(build_warmup_pass_cmd(client_cmd, num_requests),
+                          num_requests)
 
     def get_commands(self):
-
-        # Whether this is python or cpp runtime perf test.
-        is_python = self._config.runtime == "python"
+        """Build performance commands with per-case server log storage."""
         num_gpus = self._config.num_gpus
-        if is_python and num_gpus > 1:
-            # TODO: Fix https://nvbugs/4449875
-            pytest.skip(
-                "multi-gpu tests with python runtime is skipped because of hanging issue. See https://nvbugs/4449875"
-            )
+
         if is_windows() and num_gpus > 1:
             pytest.skip(
                 "multi-gpu not supported on Windows yet, skipped for now")
 
-        # Construct engine build command.
         engine_dir = self._get_engine_dir()
-        convert_cmd = []
-        build_cmd = []
-        if self._build_script == "trtllm-build" and self._config.model_name in MODEL_PATH_DICT.keys(
-        ):
-            model_path = MODEL_PATH_DICT[self._config.model_name]
-            model_dir = os.path.join(llm_models_root(), model_path)
-            if not os.path.exists(engine_dir):
-                os.makedirs(engine_dir, exist_ok=True)
-            convert_cmd, checkpoint_dir = self.get_convert_weights_command(
-                model_dir, engine_dir)
-            if self._config.num_loras > 0:
-                if self._config.model_name in LORA_MODEL_PATH.keys():
-                    model_dir = os.path.join(
-                        llm_models_root(),
-                        LORA_MODEL_PATH[self._config.model_name])
-                    convert_lora_cmd, lora_checkpoint_dir = self.get_convert_lora_weights_command(
-                        model_dir, engine_dir)
-                    convert_cmd += [";"]
-                    convert_cmd += convert_lora_cmd
-                else:
-                    pytest.skip(
-                        f"There is no LoRA weights model for {self._config.model_name}"
-                    )
-            build_cmd = self.get_trtllm_build_command(engine_dir,
-                                                      checkpoint_dir)
-        elif self._config.runtime == "bench":
-            if self._config.backend == "pytorch":
-                # Skip building process as it is pytorch backend")
-                pass
+
+        if self._config.runtime == "serve":
+            server_cmd = self.get_trtllm_serve_server_command(engine_dir)
+            client_cmds = []
+            warmup_passes = []
+            data_cmds = []
+            for bs in self._config.batch_sizes:
+                for len_idx, input_len in enumerate(self._config.input_lens):
+                    output_len = (self._config.output_lens[len_idx]
+                                  if self._config.output_lens else None)
+                    real_dataset_path = ""
+                    if self._config.model_name in SPEC_DEC_REAL_DATASET_MODELS:
+                        dataset_source = SPEC_DEC_REAL_DATASET_MODELS[
+                            self._config.model_name]
+                        print_info(
+                            f"Using real dataset source '{dataset_source}' for "
+                            f"spec-dec model: {self._config.model_name}.")
+                        real_dataset_path = os.path.join(
+                            engine_dir,
+                            f"dataset_custom_{input_len}_{output_len}.jsonl")
+                        self.generate_trtllm_custom_dataset(
+                            real_dataset_path,
+                            input_len,
+                            output_len,
+                            dataset_source=dataset_source)
+                    client_cmd = self.get_trtllm_serve_client_command(
+                        engine_dir,
+                        input_len,
+                        output_len,
+                        real_dataset_path=real_dataset_path)
+                    client_cmds.append(client_cmd)
+                    warmup_passes.append(
+                        self._get_serve_warmup_pass(engine_dir, input_len,
+                                                    output_len, client_cmd))
+            server_env = os.environ.copy()
+            if self._config.model_name.startswith("qwen3.8_flash_next_"):
+                server_env["TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD"] = "1"
+            if self._config.model_name in NEMOTRON_SUPER_MODELS:
+                server_env["TLLM_ALLOW_LONG_MAX_MODEL_LEN"] = "1"
+            if self._config.model_name in KIMI_K3_MODELS:
+                server_env.update(KIMI_K3_SERVER_ENV)
+            if self._config.model_name in DEEPSEEK_V41_MODELS:
+                # Compare real acceptance with the same bounded-replay policy.
+                server_env = {
+                    name: value
+                    for name, value in server_env.items()
+                    if not name.startswith("TRTLLM_V41_")
+                }
+                server_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS",
+                               None)
+                server_env["TRTLLM_V41_DECODER_BOUNDED_REPLAY"] = "1"
+            if self._config.model_name in {
+                    "kimi_k3_nvfp4_dep8",
+                    "glm_5.3_flash_nvfp4_mtp_bf16_kv",
+                    "minimax_m3.1_flash_nvfp4",
+                    "minimax_m3.1_flash_nvfp4_dspark",
+                    "muse_spark_open_nvfp4_agentx",
+            }:
+                server_timeout = 5400
+            elif self._config.model_name in QWEN38_MTP_MODELS:
+                server_timeout = 5400
+            elif self._config.model_name in NEMOTRON_SUPER_MODELS:
+                server_timeout = 3600
+            elif self._config.model_name in KIMI_K3_MODELS:
+                server_timeout = 5400
+            elif self._config.model_name in DEEPSEEK_V41_MODELS:
+                server_timeout = 3600
+            elif self._config.model_name == "deepseek_v4_pro_base_fp8":
+                # Allow time for model loading and executor warmup.
+                server_timeout = 1800
+            elif self._config.model_name == "minimax_m3_fp4":
+                # Cold MSA JIT compilation can exceed the default 10 minutes.
+                server_timeout = 1800
+            elif self._config.model_name == "glm_5.3_fp8":
+                # Allow time for checkpoint loading and cold executor warmup.
+                server_timeout = 1800
+            elif self._config.model_name == "muse_spark_open_nvfp4":
+                # Allow time for NVFP4 checkpoint loading and executor warmup.
+                server_timeout = 3600
+            elif self._config.model_name in {
+                    "glm_5.3_flash_fp8",
+                    "glm_5.3_flash_fp8_mtp",
+                    *GLM53_FLASH_NVFP4_MODELS,
+            }:
+                # Weight loading and executor warmup can exceed 10 minutes.
+                server_timeout = 3600
             else:
-                build_cmd = self.get_trtllm_bench_build_command(engine_dir)
-        else:
-            build_cmd = self.get_benchmark_build_command(engine_dir)
+                server_timeout = 600
+            server_log_dir = None
+            if self._output_dir is not None:
+                server_log_dir = os.path.abspath(
+                    os.path.join(self._output_dir, "detailed_results",
+                                 os.path.basename(engine_dir)))
+            return PerfServeScriptTestCmds(server_cmd=server_cmd,
+                                           client_cmds=client_cmds,
+                                           data_cmds=data_cmds,
+                                           server_env=server_env,
+                                           server_timeout=server_timeout,
+                                           warmup_passes=warmup_passes,
+                                           server_log_dir=server_log_dir)
+
+        # PyTorch loads model checkpoints directly.
+        build_cmd = []
+        if self._config.runtime != "bench":
+            pytest.skip("only support trtllm-bench and serve runtime")
+
         # Construct prepare synthetic data command
         data_cmds = []
 
@@ -1413,43 +1846,32 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
             for len_idx, input_len in enumerate(self._config.input_lens):
                 output_len = None if self._config.is_bert_like(
                 ) else self._config.output_lens[len_idx]
-                if is_python:
-                    benchmark_cmd = self.get_python_runtime_benchmark_command(
-                        engine_dir, bs, input_len, output_len)
-                elif self._config.runtime == "bench":
+                if self._config.runtime == "bench":
                     benchmark_cmd = self.get_trtllm_bench_command(engine_dir)
-                elif self._config.runtime == "cpp":
-                    benchmark_cmd = self.get_gpt_session_runtime_benchmark_command(
-                        engine_dir, bs, input_len, output_len)
                 else:
-                    benchmark_cmd = self.get_gpt_manager_runtime_benchmark_command(
-                        engine_dir, bs, input_len)
+                    pytest.skip("only support trtllm-bench and serve runtime")
                 benchmark_cmds.append(benchmark_cmd)
-                if not self._config.runtime == "cpp" and not is_python:
-                    data_cmd = self.get_prepare_data_command(
-                        engine_dir, input_len, output_len)
-                    data_cmds.append(data_cmd)
+                data_cmd = self.get_prepare_data_command(
+                    engine_dir, input_len, output_len)
+                data_cmds.append(data_cmd)
 
         # Construct MPI command.
         mpi_cmd = []
-        if num_gpus > 1 and num_gpus <= 8 and not self._config.runtime == "bench":
-            if cpu_socket_count_gt_1():
-                mpi_cmd = [
-                    "mpirun", "--map-by", "socket", "-n", f"{num_gpus}",
-                    "--allow-run-as-root"
-                ]
-            else:
-                mpi_cmd = ["mpirun", "-n", f"{num_gpus}", "--allow-run-as-root"]
-        if self._build_script == "trtllm-bench":
-            return PerfBenchScriptTestCmds(data_cmds, build_cmd, benchmark_cmds,
-                                           mpi_cmd, is_python)
-        else:
-            return PerfScriptTestCmds(convert_cmd, build_cmd, data_cmds,
-                                      benchmark_cmds, mpi_cmd, is_python)
+        if num_gpus > 1 and num_gpus <= 8:
+            if self._config.runtime == "bench" and os.getenv(
+                    "TRTLLM_BENCH_USE_MPIRUN"):
+                mpi_cmd = ["mpirun", "-n", f"{num_gpus}"]
+                for var in ["CPATH", "TRITON_PTXAS_PATH", "TRTLLM_LOG_LEVEL"]:
+                    if os.getenv(var):
+                        mpi_cmd.extend(["-x", var])
+                mpi_cmd.append("trtllm-llmapi-launch")
 
-    def get_perf_result(self, outputs: Dict[int, str]) -> float:
+        return PerfBenchScriptTestCmds(data_cmds, build_cmd, benchmark_cmds,
+                                       mpi_cmd)
+
+    def get_perf_result(self, outputs: Dict[int, str]) -> float | None:
         """
-        Get perf metric result from test output logs.
+        Get a measured value, or None for an explicitly unavailable metric.
         """
         metric = self._current_metric
         cmd_idx = metric.cmd_idx
@@ -1459,7 +1881,7 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         # Make sure we have outputs.
         assert cmd_idx in outputs, f"Output log for command {cmd_idx} does not exist!"
 
-        # Use the regex to go through the log from the N-th command, where N = cmd_idx.
+        # Use all applicable regex patterns to go through the log from the N-th command, where N = cmd_idx.
         print_info(
             f"Searching for metric {metric_name} from output log of command {cmd_idx} ..."
         )
@@ -1468,21 +1890,29 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
             metric.metric_regex.search(line)
             for line in outputs[cmd_idx].split("\n")
         ]
-        metric_values = [
-            float(match.group(1)) for match in regex_matches if match
-        ]
+        metric_values = []
+        unavailable = False
+        for match in regex_matches:
+            if match:
+                # Handle multiple capture groups - use the first non-None group
+                value = None
+                for i in range(1, len(match.groups()) + 1):
+                    if match.group(i) is not None:
+                        value = match.group(i)
+                        break
+                if value == "N/A":
+                    unavailable = True
+                elif value is not None:
+                    metric_values.append(float(value))
 
-        if len(metric_values) == 0:
-            if self._build_script == "trtllm-build" and metric.metric_type == PerfMetricType.ENGINE_SIZE:
-                metric_values = [0.0]
-            elif self._build_script == "trtllm-bench" and self._config.num_gpus > 1 and metric.metric_type == PerfMetricType.BUILD_TIME:
-                print_info("skip building process for multi-gpu test"
-                           )  #https://nvbugspro.nvidia.com/bug/5210111
-                metric_values = [0.0]
-            else:
-                raise RuntimeError(
-                    f"Cannot find perf result for {metric_name} from perf script logs!"
-                )
+        if not metric_values and unavailable:
+            print_info(f"Metric {metric_name} is N/A; skip recording it.")
+            return None
+
+        if not metric_values:
+            raise RuntimeError(
+                f"Cannot find perf result for {metric_name} from perf script logs!"
+            )
 
         if metric.metric_type in BUILDER_METRICS and metric.metric_type != PerfMetricType.ENGINE_SIZE:
             # For enc-dec models, there are 2 builder perf metrics, we add them up.
@@ -1509,7 +1939,7 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                     f"Combining up enc builder_perf {enc_metrics} and dec builder_perf {dec_metrics} to {metric_values}."
                 )
             # For other models, builder metric should equal # gpus.
-            elif self._build_script != "trtllm-build" and self._build_script != "trtllm-bench":
+            elif self._config.runtime != "bench":
                 assert len(
                     metric_values
                 ) == num_gpus, f"num of metrics: {len(metric_values)} should match num_gpus: {num_gpus}"
@@ -1541,13 +1971,97 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         """
         Run through the commands and parse multiple perf metrics from the logs.
         """
-        #print info to separate cases
-        print_info(f"Running perf test for case: {self._short_test_name}")
         self._current_cmd_idx = 0
         metrics = self._get_metrics()
+        commands = self.get_commands()
         outputs = {}
         result_states = {}
         errors = []
+        copy_error = None
+
+        if self._config.runtime == 'bench':
+            print_info(f"Running command for generating dataset")
+            outputs = self.run_ex(commands=commands,
+                                  cmd_idx=self._current_cmd_idx,
+                                  full_test_name="prepare_dataset",
+                                  metric_type=None,
+                                  venv=llm_venv,
+                                  gpu_clock_lock=gpu_clock_lock,
+                                  session_data_writer=session_data_writer,
+                                  output_dir=output_dir,
+                                  outputs=outputs,
+                                  original_test_name="prepare_dataset")
+            result_state = self.get_result_state()
+            result_states[self._current_cmd_idx] = result_state
+            if result_state != "valid":
+                errors.append(self.get_error())
+
+        # Note: unlike 'bench', 'serve' has no separate setup step here. The
+        # server is started as part of processing the first metric below
+        # (KV_CACHE_SIZE, cmd_idx=0) so that its startup log is captured and
+        # can be parsed, instead of being discarded as a setup command.
+
+        try:
+            for metric in metrics:
+                assert metric.cmd_idx >= self._current_cmd_idx, "Command indices must be in ascending order!"
+                self._current_cmd_idx = metric.cmd_idx
+                self._current_metric = metric
+
+                if self._current_cmd_idx in result_states and result_states[
+                        self._current_cmd_idx] == "failed":
+                    print_warning(
+                        f"Skipped running command for {metric.metric_name} since the previous run failed."
+                    )
+                    continue
+
+                if 0 in result_states and result_states[0] == "failed":
+                    print_warning(
+                        f"Skipped running command for {metric.metric_name} since the server/build command failed."
+                    )
+                    continue
+
+                print_info(f"Running command for {metric.metric_name}")
+                outputs = self.run_ex(
+                    commands=commands,
+                    cmd_idx=self._current_cmd_idx,
+                    full_test_name=metric.metric_name,
+                    metric_type=metric.metric_type,
+                    venv=llm_venv,
+                    gpu_clock_lock=gpu_clock_lock,
+                    session_data_writer=session_data_writer,
+                    output_dir=output_dir,
+                    outputs=outputs,
+                    original_test_name=metric.original_test_name)
+
+                result_state = self.get_result_state()
+                result_states[self._current_cmd_idx] = result_state
+                if result_state != "valid":
+                    errors.append(self.get_error())
+                    if self._current_cmd_idx in self._test_results:
+                        del self._test_results[self._current_cmd_idx]
+
+        finally:
+            if isinstance(commands, PerfServeScriptTestCmds):
+                print_info("Stopping serve server")
+                commands.stop_server()
+            engine_dir = self._get_engine_dir()
+            if (self._config.model_name in DEEPSEEK_V41_MODELS
+                    and os.path.isdir(engine_dir)):
+                # Preserve raw results, prompts and config before workspace cleanup.
+                result_dir = os.path.join(output_dir, "detailed_results",
+                                          os.path.basename(engine_dir))
+                try:
+                    shutil.copytree(engine_dir, result_dir, dirs_exist_ok=True)
+                except OSError as error:
+                    copy_error = error
+                    print_warning(
+                        f"Failed to preserve detailed results in {result_dir}: {error}"
+                    )
+            if copy_error is None:
+                shutil.rmtree(engine_dir, ignore_errors=True)
+
+        if copy_error is not None:
+            errors.append(copy_error)
 
         def add_myelin_time_pass_to(input_env):
             time_pass_flag = r" -time_pass=on"
@@ -1557,71 +2071,11 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
             return old_myelin_env
 
         old_llm_venv = add_myelin_time_pass_to(llm_venv._new_env)
-        if self._config.runtime == 'bench':
-            #prepare dataset first for trtllm-bench
-            print_info(f"Running command for generating dataset")
-            outputs = self.run_ex("prepare_dataset",
-                                  llm_venv,
-                                  gpu_clock_lock,
-                                  session_data_writer,
-                                  output_dir,
-                                  outputs=outputs,
-                                  original_test_name="prepare_dataset",
-                                  cmd_idx=self._current_cmd_idx)
-
-            # Save the result state.
-            result_state = self.get_result_state()
-            result_states[self._current_cmd_idx] = result_state
-            if result_state != "valid":
-                errors.append(self.get_error())
-
-        try:
-            for metric in metrics:
-                # Make sure that cmd_idx is in ascending order.
-                assert metric.cmd_idx >= self._current_cmd_idx, "Command indices must be in ascending order!"
-                self._current_cmd_idx = metric.cmd_idx
-                self._current_metric = metric
-
-                # If the same command has previously failed, do not run it again.
-                if self._current_cmd_idx in result_states and result_states[
-                        self._current_cmd_idx] == "failed":
-                    print_warning(
-                        f"Skipped running command for {metric.metric_name} since the previous run failed."
-                    )
-                    continue
-
-                # If engine build command already failed, do not run benchmark commands.
-                if 0 in result_states and result_states[0] == "failed":
-                    print_warning(
-                        f"Skipped running command for {metric.metric_name} since the engine building command failed."
-                    )
-                    continue
-
-                # Run the command or reuse the existing output logs.
-                print_info(f"Running command for {metric.metric_name}")
-                outputs = self.run_ex(
-                    metric.metric_name,
-                    llm_venv,
-                    gpu_clock_lock,
-                    session_data_writer,
-                    output_dir,
-                    outputs=outputs,
-                    original_test_name=metric.original_test_name,
-                    cmd_idx=self._current_cmd_idx)
-
-                # Save the result state.
-                result_state = self.get_result_state()
-                result_states[self._current_cmd_idx] = result_state
-                if result_state != "valid":
-                    errors.append(self.get_error())
-        finally:
-            # Clean up engine dir after use.
-            shutil.rmtree(self._get_engine_dir(), ignore_errors=True)
-
         llm_venv._new_env["__LUNOWUD"] = old_llm_venv
 
         # Check if any commands failed.
-        if not all([result_states[idx] == "valid" for idx in result_states]):
+        if errors or not all(
+            [result_states[idx] == "valid" for idx in result_states]):
             # If there is only one error, throw it directly.
             if len(errors) == 1:
                 raise errors[0]
@@ -1645,15 +2099,26 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         """
         Generate all the metric configs for the current test.
         """
-
         metrics = []
 
-        # Build command is the first command.
-        cmd_idx = 0 if self._config.runtime != "bench" else 1
-        if self._config.runtime == "bench":
+        if self._config.runtime == "serve":
+            cmd_idx = 0
+        elif self._config.runtime == "bench":
+            cmd_idx = 1
+        else:
+            cmd_idx = 0
+
+        if self._config.runtime == "serve":
+            # No engine build step, but the server start command (cmd_idx=0)
+            # still emits the KV cache size, so collect it like trtllm-bench does.
+            builder_metrics = [PerfMetricType.KV_CACHE_SIZE]
+            print_info(
+                f"Skip building process for {self._config.model_name} as serve handles model loading"
+            )
+        elif self._config.runtime == "bench":
             if self._config.backend == "pytorch":
                 print_info(
-                    f"Skip building process for {self._config.model_name} as it is pytorch backend"
+                    f"Skip building process for {self._config.model_name} as it is {self._config.backend} backend"
                 )
                 builder_metrics = []
             else:
@@ -1666,7 +2131,7 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
             metrics.append(
                 PerfTestMetric(
                     original_test_name=self._full_test_name,
-                    metric_name=self._get_metric_name(metric_type),
+                    metric_name=self._get_metric_name(metric_type=metric_type),
                     metric_type=metric_type,
                     metric_regex=self._get_metric_regex(metric_type),
                     metric_threshold=self._get_metric_threshold(metric_type),
@@ -1674,46 +2139,34 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                         metric_type),
                     cmd_idx=cmd_idx,
                 ))
-        if self._config.build_only:
-            return metrics
 
         # Then, construct inference latency and gpu mem usage metrics, for each
         # bs and each seq len.
         for bs in self._config.batch_sizes:
             for len_idx, input_len in enumerate(self._config.input_lens):
                 cmd_idx += 1
-                output_len = None if self._config.is_bert_like(
-                ) else self._config.output_lens[len_idx]
+                output_len = (self._config.output_lens[len_idx]
+                              if self._config.output_lens else None)
 
                 # Get list of metrics depending on config.
-                if self._config.runtime == "bench":
+                if self._config.runtime == "serve":
+                    metric_types = AGGR_SERVER_METRICS.copy()
+                elif self._config.runtime == "bench":
                     metric_types = BENCH_INFERENCE_METRICS.copy()
                     if self._config.streaming == "streaming":
                         metric_types.append(PerfMetricType.FIRST_TOKEN_TIME)
                         metric_types.append(PerfMetricType.OUTPUT_TOKEN_TIME)
                 else:
                     metric_types = INFERENCE_METRICS.copy()
-                if self._config.runtime == "cpp":
-                    metric_types.append(PerfMetricType.TOKEN_THROUGHPUT)
-
-                if self._config.runtime == "cppmanager":
-                    metric_types = MANAGER_INFERENCE_METRICS.copy()
-                    if self._config.streaming == "streaming":
-                        metric_types.append(PerfMetricType.FIRST_TOKEN_TIME)
-                    if self._config.mode != "plugin_ifb" or self._config.is_mamba_family(
-                    ):
-                        metric_types.remove(PerfMetricType.KV_CACHE_SIZE)
-                if self._config.is_bert_like(
-                ) and self._config.runtime == "cpp":
-                    # TODO: bertBenchmark does not report peak GPU memory yet.
-                    metric_types = BERT_CPP_INFERENCE_METRICS
-
                 for metric_type in metric_types:
                     metrics.append(
                         PerfTestMetric(
                             original_test_name=self._full_test_name,
                             metric_name=self._get_metric_name(
-                                metric_type, bs, input_len, output_len),
+                                metric_type=metric_type,
+                                bs=bs,
+                                input_len=input_len,
+                                output_len=output_len),
                             metric_type=metric_type,
                             metric_regex=self._get_metric_regex(metric_type),
                             metric_threshold=self._get_metric_threshold(
@@ -1729,7 +2182,10 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                          metric_type: PerfMetricType,
                          bs: int = None,
                          input_len: int = None,
-                         output_len: int = None) -> str:
+                         output_len: int = None,
+                         server_name: str = None,
+                         client_name: str = None,
+                         disagg_config_name: str = None) -> str:
         """
         Construct the metric name for given metric_type, bs, input_len, and output_len.
         """
@@ -1737,6 +2193,14 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         if metric_type in BUILDER_METRICS:
             # We build one engine for all benchmark runs, so add all bs and seq lens to the metric name.
             metric_label = self._config.to_string()
+        elif self._config.runtime == "aggr_server":
+            metric_label = self._config.to_string(
+                custom_server_name=server_name,
+                custom_client_name=client_name,
+            )
+        elif self._config.runtime == "multi_node_disagg_server":
+            metric_label = self._config.to_string(
+                custom_server_name=disagg_config_name)
         else:
             # Otherwise, generate per-bs and per-seqlen label.
             metric_label = self._config.to_string(
@@ -1752,14 +2216,24 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         Get the regex used to parse the metric result for the metric type.
         """
 
-        if self._config.runtime == "bench":
+        if self._config.runtime == "serve":
+            if metric_type not in AGGR_SERVER_PERF_METRIC_LOG_QUERIES:
+                raise ValueError(f"Unexpected metric_type: {metric_type}")
+            return AGGR_SERVER_PERF_METRIC_LOG_QUERIES[metric_type]
+        elif self._config.runtime == "bench":
             if metric_type not in BENCH_PERF_METRIC_LOG_QUERIES:
                 raise ValueError(f"Unexpected metric_type: {metric_type}")
             return BENCH_PERF_METRIC_LOG_QUERIES[metric_type]
-        else:
-            if metric_type not in PERF_METRIC_LOG_QUERIES:
+        elif self._config.runtime == "aggr_server":
+            if metric_type not in AGGR_SERVER_PERF_METRIC_LOG_QUERIES:
                 raise ValueError(f"Unexpected metric_type: {metric_type}")
-            return PERF_METRIC_LOG_QUERIES[metric_type]
+            return AGGR_SERVER_PERF_METRIC_LOG_QUERIES[metric_type]
+        elif self._config.runtime == "multi_node_disagg_server":
+            if metric_type not in AGGR_SERVER_PERF_METRIC_LOG_QUERIES:
+                raise ValueError(f"Unexpected metric_type: {metric_type}")
+            return AGGR_SERVER_PERF_METRIC_LOG_QUERIES[metric_type]
+        else:
+            pytest.skip("only support trtllm-bench and serve runtime")
 
     def _get_metric_threshold(self, metric_type: PerfMetricType) -> float:
         """
@@ -1790,8 +2264,9 @@ def run_perf_test(perf_case_name, trt_performance_cache_fpath,
     """
     working_dir = llm_venv.get_working_directory()
     test_runner = MultiMetricPerfTest(perf_case_name)
-    test_runner.set_runtime_configs(llm_root, working_dir,
-                                    trt_performance_cache_fpath)
+    test_runner.set_runtime_configs(llm_root, working_dir, output_dir,
+                                    trt_performance_cache_fpath,
+                                    trt_gpu_clock_lock)
     test_runner.run_metrics(llm_venv, trt_gpu_clock_lock,
                             llm_session_data_writer, output_dir)
 

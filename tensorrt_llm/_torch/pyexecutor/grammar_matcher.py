@@ -1,13 +1,17 @@
-import json
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import os
 from abc import ABC, abstractmethod
+from typing import Callable, Optional
 
 import llguidance
 import llguidance.torch
 import torch
 import xgrammar
 
-from ...bindings.executor import GuidedDecodingConfig, GuidedDecodingParams
+from tensorrt_llm.llmapi.llm_args import GuidedDecodingConfig
+
+from ...bindings.executor import GuidedDecodingParams
 
 
 class GrammarMatcher(ABC):
@@ -17,8 +21,16 @@ class GrammarMatcher(ABC):
         pass
 
     @abstractmethod
+    def rollback(self, num_tokens: int) -> None:
+        pass
+
+    @abstractmethod
     def fill_next_token_bitmask(self, next_token_bitmask: torch.Tensor,
                                 index: int) -> None:
+        pass
+
+    @abstractmethod
+    def is_terminated(self) -> bool:
         pass
 
 
@@ -39,15 +51,23 @@ class XGrammarMatcher(GrammarMatcher):
     def accept_token(self, token_id: int) -> bool:
         return self._matcher.accept_token(token_id)
 
+    def rollback(self, num_tokens: int) -> None:
+        self._matcher.rollback(num_tokens)
+
     def fill_next_token_bitmask(self, next_token_bitmask: torch.Tensor,
                                 index: int) -> None:
         self._matcher.fill_next_token_bitmask(next_token_bitmask, index)
 
+    def is_terminated(self) -> bool:
+        return self._matcher.is_terminated()
+
 
 class XGrammarMatcherFactory(GrammarMatcherFactory):
 
-    def __init__(self, guided_decoding_config: GuidedDecodingConfig,
-                 vocab_size_padded: int):
+    def __init__(self,
+                 guided_decoding_config: GuidedDecodingConfig,
+                 vocab_size_padded: int,
+                 max_num_draft_tokens: int = 0):
         super().__init__()
         vocab_type = xgrammar.VocabType.RAW
         add_prefix_space = False
@@ -56,6 +76,9 @@ class XGrammarMatcherFactory(GrammarMatcherFactory):
                 guided_decoding_config.tokenizer_str)
             vocab_type = metadata["vocab_type"]
             add_prefix_space = metadata["add_prefix_space"]
+        elif guided_decoding_config.vocab_type is not None:
+            vocab_type = xgrammar.VocabType[
+                guided_decoding_config.vocab_type.upper()]
 
         tokenizer_info = xgrammar.TokenizerInfo(
             guided_decoding_config.encoded_vocab,
@@ -72,6 +95,7 @@ class XGrammarMatcherFactory(GrammarMatcherFactory):
             cache_enabled=True,
             cache_limit_bytes=cache_limit_bytes,
         )
+        self.max_num_draft_tokens = max_num_draft_tokens
 
     def create(self,
                guided_decoding_params: GuidedDecodingParams) -> XGrammarMatcher:
@@ -85,47 +109,59 @@ class XGrammarMatcherFactory(GrammarMatcherFactory):
                 compiled_grammar = self._xgrammar_compiler.compile_json_schema(
                     guide)
             case GuidedDecodingParams.GuideType.REGEX:
-                grammar = xgrammar.Grammar.from_regex(guide)
-                compiled_grammar = self._xgrammar_compiler.compile_grammar(
-                    grammar)
+                compiled_grammar = self._xgrammar_compiler.compile_regex(guide)
             case GuidedDecodingParams.GuideType.EBNF_GRAMMAR:
-                grammar = xgrammar.Grammar.from_ebnf(guide)
                 compiled_grammar = self._xgrammar_compiler.compile_grammar(
-                    grammar)
+                    guide)
             case GuidedDecodingParams.GuideType.STRUCTURAL_TAG:
-                structural_tag_parameters = json.loads(guide)
-                structures = structural_tag_parameters["structures"]
-                structures = [
-                    xgrammar.StructuralTagItem(begin=s["begin"],
-                                               schema=json.dumps(s["schema"]),
-                                               end=s["end"]) for s in structures
-                ]
-                triggers = structural_tag_parameters["triggers"]
                 compiled_grammar = self._xgrammar_compiler.compile_structural_tag(
-                    structures, triggers)
+                    guide)
             case _:
                 raise ValueError(f"Unsupported guide type: {guide_type}.")
 
-        matcher = xgrammar.GrammarMatcher(compiled_grammar)
+        matcher = xgrammar.GrammarMatcher(
+            compiled_grammar, max_rollback_tokens=self.max_num_draft_tokens)
         return XGrammarMatcher(matcher)
 
 
 class LLGuidanceMatcher(GrammarMatcher):
 
-    def __init__(self, matcher: llguidance.LLMatcher):
+    def __init__(self, matcher: llguidance.LLMatcher, eos_token: int):
         super().__init__()
         self._matcher = matcher
+        self._eos_token = eos_token
+        self._is_terminated = False
 
     def accept_token(self, token_id: int) -> bool:
-        result = self._matcher.consume_token(token_id)
+        if self._matcher.is_stopped():
+            # Accept EOS token only if the matcher is stopped.
+            if token_id == self._eos_token:
+                self._is_terminated = True
+                return True
+            else:
+                return False
+
+        num_accepted = self._matcher.try_consume_tokens([token_id])
         self._check_err()
-        return result
+        return num_accepted > 0
+
+    def rollback(self, num_tokens: int) -> None:
+        if num_tokens == 0:
+            return
+        if self._is_terminated:
+            self._is_terminated = False
+            num_tokens -= 1
+        self._matcher.rollback(num_tokens)
+        self._check_err()
 
     def fill_next_token_bitmask(self, next_token_bitmask: torch.Tensor,
                                 index: int) -> None:
         llguidance.torch.fill_next_token_bitmask(self._matcher,
                                                  next_token_bitmask, index)
         self._check_err()
+
+    def is_terminated(self) -> bool:
+        return self._is_terminated
 
     def _check_err(self) -> None:
         if self._matcher.is_error():
@@ -135,9 +171,30 @@ class LLGuidanceMatcher(GrammarMatcher):
 
 class LLGuidanceMatcherFactory(GrammarMatcherFactory):
 
-    def __init__(self, guided_decoding_config: GuidedDecodingConfig,
-                 vocab_size_padded: int):
+    def __init__(self,
+                 guided_decoding_config: GuidedDecodingConfig,
+                 vocab_size_padded: int,
+                 tokenizer: Optional[llguidance.LLTokenizer] = None,
+                 json_schema_lark: Optional[Callable[[str], str]] = None):
+        """Build the factory's llguidance tokenizer.
+
+        Args:
+            guided_decoding_config: The guided decoding config; its
+                `tokenizer_str` is the Hugging Face tokenizer JSON to build the
+                llguidance tokenizer from, unless `tokenizer` is given.
+            vocab_size_padded: The vocabulary size the token bitmask covers.
+            tokenizer: A ready llguidance tokenizer, for vocabularies with no
+                Hugging Face tokenizer JSON (Tekken).
+            json_schema_lark: Renders the Lark grammar of a JSON response from
+                its serialized schema, for models whose structured responses
+                may open with a reasoning section (Mistral-Large-4). Without
+                it, a JSON response is constrained from its first token.
+        """
         super().__init__()
+        self._json_schema_lark = json_schema_lark
+        if tokenizer is not None:
+            self._tokenizer = tokenizer
+            return
         tokenizer_str = guided_decoding_config.tokenizer_str
         stop_token_ids = guided_decoding_config.stop_token_ids
 
@@ -163,10 +220,9 @@ class LLGuidanceMatcherFactory(GrammarMatcherFactory):
         grammar = None
         match guide_type:
             case GuidedDecodingParams.GuideType.JSON:
-                grammar = llguidance.LLMatcher.grammar_from_json_schema(
-                    '{"type": "object"}')
+                grammar = self._json_grammar('{"type": "object"}')
             case GuidedDecodingParams.GuideType.JSON_SCHEMA:
-                grammar = llguidance.LLMatcher.grammar_from_json_schema(guide)
+                grammar = self._json_grammar(guide)
             case GuidedDecodingParams.GuideType.REGEX:
                 grammar = llguidance.LLMatcher.grammar_from_regex(guide)
             case GuidedDecodingParams.GuideType.EBNF_GRAMMAR:
@@ -181,4 +237,10 @@ class LLGuidanceMatcherFactory(GrammarMatcherFactory):
         if matcher.is_error():
             raise ValueError(f"LLGuidance matcher error: {matcher.get_error()}")
 
-        return LLGuidanceMatcher(matcher)
+        return LLGuidanceMatcher(matcher, self._tokenizer.eos_token)
+
+    def _json_grammar(self, json_schema: str) -> str:
+        if self._json_schema_lark is None:
+            return llguidance.LLMatcher.grammar_from_json_schema(json_schema)
+        return llguidance.LLMatcher.grammar_from_lark(
+            self._json_schema_lark(json_schema))

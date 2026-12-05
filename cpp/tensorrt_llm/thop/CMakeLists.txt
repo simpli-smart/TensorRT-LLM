@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2024 NVIDIA CORPORATION &
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION &
 # AFFILIATES. All rights reserved. SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not
@@ -29,25 +29,69 @@ else() # Windows
 endif()
 
 add_library(th_utils STATIC thUtils.cpp)
+# Shared-library consumers must explicitly link ${SHARED_TARGET} before the
+# transitive static components of tllm::torch_utils to share its logger and
+# driver-wrapper singletons (see cmake/modules/modeling_v2.cmake).
+add_library(tllm::torch_utils ALIAS th_utils)
+# Torch headers require C++20 reversed operator== synthesis.
+target_compile_features(th_utils PUBLIC cxx_std_20)
 set_property(TARGET th_utils PROPERTY POSITION_INDEPENDENT_CODE ON)
-set_property(TARGET th_utils PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
-target_link_libraries(th_utils PUBLIC ${TORCH_LIBRARIES} ${CUBLAS_LIB}
-                                      ${CURAND_LIB})
+target_link_libraries(th_utils PUBLIC tllm::runtime_buffers ${TORCH_LIBRARIES}
+                                      Python3::Python)
 
-# TODO This does not compile with internal cutlass MOE gemm
-add_library(
-  th_common SHARED
+function(add_th_common_family target)
+  add_library(${target} OBJECT ${ARGN})
+  set_property(TARGET ${target} PROPERTY POSITION_INDEPENDENT_CODE ON)
+  set_target_properties(${target} PROPERTIES CXX_STANDARD 20
+                                             CXX_STANDARD_REQUIRED ON)
+  target_link_libraries(
+    ${target} PRIVATE ${TORCH_LIBRARIES} th_utils ${Python3_LIBRARIES}
+                      ${SHARED_TARGET} pg_utils)
+endfunction()
+
+add_th_common_family(
+  th_common_attention
   mlaPreprocessOp.cpp
-  allgatherOp.cpp
-  allreduceOp.cpp
   attentionOp.cpp
-  causalConv1dOp.cpp
-  convertSpecDecodingMaskToPackedMaskOp.cpp
+  phasedFmha.cpp
+  fmhaPackMaskOp.cpp
+  deepseekV4BlockTableOp.cpp
+  inverseRopeFp8QuantOp.cpp
+  kdaDecodeOp.cpp
+  attnResOp.cpp
+  fusedQKNormRopeOp.cpp
+  IndexerKCacheGatherOp.cpp
+  IndexerKCacheScatterOp.cpp
+  IndexerTopKOp.cpp
+  sparseKvCacheCompactOp.cpp
+  mlaRopeInplaceOp.cpp
+  relativeAttentionBiasOp.cpp
+  dsv3RopeOp.cpp
+  convertReqIndexToGlobalOp.cpp
+  nvfp4MlaKvCacheGatherOp.cpp
+  pagedFp8ContextFmhaOp.cpp
+  trtllmGenQKVProcessOp.cpp
+  csa2SparseContextOp.cpp
+  csa2SparseDecodeOp.cpp)
+target_include_directories(th_common_attention
+                           PRIVATE ${TRTLLM_FMHA_PARAMS_GENERATED_INCLUDE_DIR})
+# pagedFp8ContextFmhaOp.cpp includes the trtllm-gen FMHA runner headers (see
+# th_common_visual_gen below).
+target_link_libraries(th_common_attention PRIVATE trtllm_gen_fmha_interface)
+
+# MiniMax-M3 torch ops live in minimaxM3/; that directory adds them to
+# th_common_attention with target_sources() so the list stays next to the files.
+add_subdirectory(minimaxM3)
+
+add_th_common_family(
+  th_common_gemm_quant
   cutlassScaledMM.cpp
   cublasScaledMM.cpp
+  cublasFp4ScaledMM.cpp
+  cudaNvfp4MM.cpp
+  marlinNvfp4MM.cpp
+  marlinRepack.cpp
   cudaScaledMM.cpp
-  dynamicDecodeOp.cpp
-  fmhaPackMaskOp.cpp
   fp8Op.cpp
   fp8PerTensorScalingTrtllmGenGemm.cpp
   fp4Op.cpp
@@ -56,69 +100,150 @@ add_library(
   fp8BatchedGemmTrtllmGen.cpp
   fp4Quantize.cpp
   fp4BatchedQuantize.cpp
+  fp4xFp8GemmTrtllmGen.cpp
   fp8BlockScalingGemm.cpp
   fp8RowwiseGemm.cpp
   fp8Quantize.cpp
   dsv3FusedAGemmOp.cpp
-  fusedQKNormRopeOp.cpp
-  fusedTopkSoftmax.cpp
-  gatherTreeOp.cpp
+  deepseekV4QNormOp.cpp
+  fusedAddRMSNormQuant.cpp
+  fusedActivationQuant.cpp
+  fusedGatedRMSNormQuant.cpp
+  rmsNormFp4Quant.cpp
   groupRmsNormOp.cpp
-  llama4MinLatency.cpp
-  logitsBitmaskOp.cpp
-  mambaConv1dOp.cpp
-  moeOp.cpp
-  moeUtilOp.cpp
-  moeCommOp.cpp
-  moeLoadBalanceOp.cpp
-  fp8BlockScaleMoe.cpp
-  fp8PerTensorScaleMoe.cpp
-  fp4BlockScaleMoe.cpp
-  noAuxTcOp.cpp
-  ncclCommunicatorOp.cpp
-  parallelDecodeKVCacheUpdateOp.cpp
-  redrafterCurandOp.cpp
-  reducescatterOp.cpp
-  relativeAttentionBiasOp.cpp
-  dsv3RouterGemmOp.cpp
-  renormMoeRoutingOp.cpp
-  selectiveScanOp.cpp
-  userbuffersFinalizeOp.cpp
-  userbuffersTensor.cpp
+  mxFp8Quantize.cpp
+  mxfp8Gemm.cpp
+  fusedCatFp4Op.cpp
+  fusedCatFp8Op.cpp
   weightOnlyQuantGemm.cpp
   weightOnlyQuantOp.cpp
-  mtpOp.cpp
+  finegrained_mixed_dtype_gemm_thop.cpp
+  lmHeadArgmaxOp.cpp
+  tinygemm2.cpp)
+
+# TODO: th_common_moe does not compile with USING_OSS_CUTLASS_MOE_GEMM=OFF
+# because moe/utils/moeUtilOp.cpp depends on OSS-specific MoE utility types and
+# function signatures.
+add_th_common_family(th_common_moe fusedTopkSoftmax.cpp llama4MinLatency.cpp
+                     noAuxTcOp.cpp dsv3RouterGemmOp.cpp)
+
+# MoE torch ops live in moe/<backend|role>/; that directory adds them to
+# th_common_moe with target_sources() so the list stays next to the files.
+add_subdirectory(moe)
+
+add_th_common_family(
+  th_common_distributed
+  allgatherOp.cpp
+  allreduceOp.cpp
+  alltoallOp.cpp
+  asyncUlyssesOp.cpp
+  ulyssesPostUnscatterOp.cpp
+  ulyssesPermuteScatterOp.cpp
+  helixPostProcessOp.cpp
+  ncclCommunicatorOp.cpp
+  nativeMemoryOp.cpp
+  allocateOutput.cpp
+  reducescatterOp.cpp
+  localityDomainAllocator.cpp
+  userbuffersFinalizeOp.cpp
+  userbuffersTensor.cpp
+  virtualMemoryAllocator.cpp
+  fusedGemmAllreduceOp.cpp
+  dwdpFabricGatherOp.cpp)
+
+add_th_common_family(
+  th_common_sequence causalConv1dOp.cpp gdnVerifyOp.cpp mambaConv1dOp.cpp
+  mamba2MTPSSMCacheOp.cpp selectiveScanOp.cpp)
+
+add_th_common_family(
+  th_common_visual_gen
+  fusedAdaptiveLayerNormOp.cpp
+  fusedDiTQKNormRopeOp.cpp
+  fusedDiTSplitQKNormRopeOp.cpp
+  fusedDiTSplitNormOp.cpp
+  fusedDiTGateResidNormShiftScaleOp.cpp
+  sageQuantizeOp.cpp
+  blockCausalLayoutOp.cpp
+  rotateRowsOp.cpp
+  scatterKvSlotsOp.cpp
+  denseFp8FmhaOp.cpp
+  fusedDiTQKNormRopeFp8Op.cpp
+  fusedResidualNormQuantOp.cpp)
+# denseFp8FmhaOp.cpp includes the trtllm-gen FMHA runner headers; the interface
+# target carries the compile definitions those headers need to match the
+# library's struct layouts.
+target_link_libraries(th_common_visual_gen PRIVATE trtllm_gen_fmha_interface)
+
+add_th_common_family(
+  th_common_decoding
+  logitsBitmaskOp.cpp
+  parallelDecodeKVCacheUpdateOp.cpp
+  specDecOp.cpp
+  fusedSamplingOp.cpp
+  chainSpeculativeSamplingOp.cpp
+  dynamicTreeOp.cpp
   loraOp.cpp
-  finegrained_mixed_dtype_gemm_thop.cpp)
+  inplaceSliceCopyOp.cpp
+  mhcOp.cpp
+  compressorOp.cpp)
+
+add_library(
+  th_common SHARED
+  $<TARGET_OBJECTS:th_common_attention>
+  $<TARGET_OBJECTS:th_common_gemm_quant>
+  $<TARGET_OBJECTS:th_common_moe>
+  $<TARGET_OBJECTS:th_common_distributed>
+  $<TARGET_OBJECTS:th_common_sequence>
+  $<TARGET_OBJECTS:th_common_visual_gen>
+  $<TARGET_OBJECTS:th_common_decoding>)
+tllm_localize_cutlass_runtime_helpers(th_common)
 set_property(TARGET th_common PROPERTY POSITION_INDEPENDENT_CODE ON)
-target_link_libraries(th_common PRIVATE ${TORCH_LIBRARIES} th_utils
-                                        ${Python3_LIBRARIES} ${SHARED_TARGET})
+set_target_properties(th_common PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED
+                                                           ON)
+target_link_libraries(
+  th_common PRIVATE ${TORCH_LIBRARIES} th_utils ${Python3_LIBRARIES}
+                    ${SHARED_TARGET} pg_utils)
+
+if(BUILD_DEEP_GEMM)
+  target_compile_definitions(th_common_decoding
+                             PRIVATE TRTLLM_MHC_ENABLE_FUSED_HC)
+  target_compile_definitions(th_common PRIVATE TRTLLM_MHC_ENABLE_FUSED_HC)
+endif()
 
 if(USING_OSS_CUTLASS_LOW_LATENCY_GEMM)
+  target_compile_definitions(th_common_gemm_quant
+                             PRIVATE "USING_OSS_CUTLASS_LOW_LATENCY_GEMM")
   target_compile_definitions(th_common
                              PUBLIC "USING_OSS_CUTLASS_LOW_LATENCY_GEMM")
-  message(STATUS "Enable open source Cutlass low latency gemm kernel")
 endif()
 
 if(USING_OSS_CUTLASS_FP4_GEMM)
+  target_compile_definitions(th_common_gemm_quant
+                             PRIVATE USING_OSS_CUTLASS_FP4_GEMM)
   target_compile_definitions(th_common PUBLIC USING_OSS_CUTLASS_FP4_GEMM)
 endif()
 
 if(USING_OSS_CUTLASS_MOE_GEMM)
+  target_compile_definitions(th_common_moe PRIVATE USING_OSS_CUTLASS_MOE_GEMM)
   target_compile_definitions(th_common PUBLIC USING_OSS_CUTLASS_MOE_GEMM)
 endif()
 
+if(ENABLE_CUBLASLT_FP4_GEMM)
+  target_link_libraries(th_common PRIVATE ${CUBLASLT_LIB})
+endif()
+
 if(ENABLE_MULTI_DEVICE)
+  target_include_directories(th_common_distributed
+                             PRIVATE ${MPI_C_INCLUDE_DIRS})
   target_include_directories(th_common PUBLIC ${MPI_C_INCLUDE_DIRS})
-  target_link_libraries(th_common PRIVATE ${MPI_C_LIBRARIES} ${NCCL_LIB}
-                                          CUDA::nvml)
+  target_link_libraries(th_common PRIVATE ${MPI_C_LIBRARIES} ${NCCL_LIB})
 endif()
 
 if(NOT WIN32)
   set_target_properties(
-    th_common
-    PROPERTIES LINK_FLAGS
-               "-Wl,-rpath='$ORIGIN' ${AS_NEEDED_FLAG} ${UNDEFINED_FLAG}")
+    th_common PROPERTIES BUILD_RPATH "$ORIGIN;$ORIGIN/../../nvidia/nccl/lib")
+  set_target_properties(
+    th_common PROPERTIES LINK_FLAGS "${AS_NEEDED_FLAG} ${UNDEFINED_FLAG}")
 else()
   target_link_libraries(th_common PRIVATE context_attention_src)
 endif()

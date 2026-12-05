@@ -1,6 +1,6 @@
 # Adapted from https://github.com/huggingface/transformers/blob/a7f5479b45a8040392af80bf1107a2bdd796931c/src/transformers/models/mllama/modeling_mllama.py
 #
-# Copyright 2024 the NVIDIA Inc. team. All rights reserved.
+# Copyright 2024-2026 the NVIDIA Inc. team. All rights reserved.
 # Copyright 2024 the HuggingFace Inc. team. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -25,7 +25,7 @@ from torch import nn
 from tqdm import tqdm
 
 from ...logger import logger
-from ..attention_backend.interface import AttentionMetadata
+from ..attention.backends.interface import AttentionMetadata
 from ..model_config import ModelConfig
 from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding, LMHead
@@ -261,6 +261,9 @@ class MllamaForCausalLM(nn.Module):
 @register_auto_model("MllamaForConditionalGeneration")
 class MllamaForConditionalGeneration(nn.Module):
 
+    # Vision input is not implemented.
+    supported_encoder_attention_backends = {"vision": frozenset()}
+
     def __init__(
         self,
         config: ModelConfig[config_mllama.MllamaConfig],
@@ -274,8 +277,10 @@ class MllamaForConditionalGeneration(nn.Module):
         self.hidden_size = pretrained_config.text_config.hidden_size
         self.max_num_tiles = pretrained_config.vision_config.max_num_tiles
         self.vision_output_dim = pretrained_config.vision_config.vision_output_dim
-        self.pad_token_id = (pretrained_config.pad_token_id if
-                             pretrained_config.pad_token_id is not None else -1)
+        self.pad_token_id = getattr(pretrained_config, 'pad_token_id', None)
+        if self.pad_token_id is None:
+            self.pad_token_id = getattr(pretrained_config.text_config,
+                                        'pad_token_id', -1) or -1
         self.image_size = pretrained_config.vision_config.image_size
 
         # hack config

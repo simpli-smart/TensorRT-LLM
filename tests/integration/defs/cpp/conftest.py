@@ -1,41 +1,51 @@
-import glob
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging as _logger
 import os as _os
 import pathlib as _pl
 import shutil
 import sys as _sys
-import time
+
+# Declared above the cpp_common import: this covers every file in this
+# directory, but only for imports that run after it, and cpp_common reaches
+# build_wheel while this conftest is still executing.
+__extra_import_path__ = ["~/scripts"]
 
 import defs.cpp.cpp_common as _cpp
 import pytest
-
-build_script_dir = _pl.Path(
-    __file__).parent.resolve().parent.parent.parent.parent / "scripts"
-assert build_script_dir.is_dir()
-_sys.path.append(str(build_script_dir))
-
 from build_wheel import main as build_trt_llm
-from defs.conftest import llm_models_root
+from defs.cpp.build_targets import selected_build_targets
 
 
 @pytest.fixture(scope="session")
-def build_dir():
-    return _cpp.find_build_dir()
+def build_type():
+    """CMake build type for C++ builds."""
+    # For debugging purposes, we can use the RelWithDebInfo build type.
+    return _os.environ.get("TLLM_BUILD_TYPE", "Release")
+
+
+@pytest.fixture(scope="session")
+def build_dir(build_type):
+    """Resolved build directory for the current build_type."""
+    return _cpp.find_build_dir(build_type)
 
 
 @pytest.fixture(scope="session")
 def cpp_resources_dir():
     return _pl.Path("cpp") / "tests" / "resources"
-
-
-@pytest.fixture(scope="session")
-def model_cache():
-    return llm_models_root()
-
-
-@pytest.fixture(scope="session")
-def model_cache_arg(model_cache):
-    return ["--model_cache", model_cache] if model_cache else []
 
 
 @pytest.fixture(scope="session")
@@ -76,17 +86,6 @@ def lora_setup(root_dir, cpp_resources_dir, python_exe):
         "--num-loras=128",
     ]
 
-    generate_gpt2_lora_data_args_tp1 = [
-        python_exe,
-        f"{cpp_script_dir}/generate_test_lora_weights.py",
-        f"--out-dir={cpp_data_dir}/lora-test-weights-gpt2-tp1",
-        "--tp-size=1",
-        "--hidden-size=768",
-        "--num-layers=12",
-        "--config-ids-filter=0",
-        "--no-generate-cache-pages",
-    ]
-
     generate_lora_data_args_prefetch_task_3 = [
         python_exe,
         f"{cpp_script_dir}/generate_test_lora_weights.py",
@@ -106,9 +105,6 @@ def lora_setup(root_dir, cpp_resources_dir, python_exe):
     _cpp.run_command(generate_lora_data_args_tp1, cwd=root_dir, timeout=100)
     _cpp.run_command(generate_lora_data_args_tp2, cwd=root_dir, timeout=100)
     _cpp.run_command(generate_multi_lora_tp2_args, cwd=root_dir, timeout=100)
-    _cpp.run_command(generate_gpt2_lora_data_args_tp1,
-                     cwd=root_dir,
-                     timeout=100)
     _cpp.run_command(generate_lora_data_args_prefetch_task_3,
                      cwd=root_dir,
                      timeout=100)
@@ -118,122 +114,172 @@ def lora_setup(root_dir, cpp_resources_dir, python_exe):
 
 
 @pytest.fixture(scope="session")
-def install_additional_requirements(python_exe, root_dir):
+def build_google_tests(request, build_type):
 
-    def _install(model_name: str):
-        if model_name == "mamba":
-            _cpp.run_command(
-                [python_exe, "-m", "pip", "install", "transformers>=4.39.0"],
-                cwd=root_dir,
-                env=_os.environ,
-                timeout=300,
-            )
+    if _cpp.prepare_test_bundle(build_type):
+        return
 
-        elif model_name == "recurrentgemma":
-            _cpp.run_command(
-                [
-                    python_exe,
-                    "-m",
-                    "pip",
-                    "install",
-                    "-r",
-                    "examples/models/core/recurrentgemma/requirements.txt",
-                ],
-                cwd=root_dir,
-                env=_os.environ,
-                timeout=300,
-            )
+    cuda_arch = f"{request.param}"
 
-    return _install
+    _logger.info(f"Using CUDA arch: {cuda_arch}")
+    targets = selected_build_targets(request.session.items, cuda_arch)
 
+    build_trt_llm(
+        build_type=build_type,
+        cuda_architectures=cuda_arch,
+        job_count=12,
+        use_ccache=True,
+        generator="Ninja",
+        nixl_root="/opt/nvidia/nvda_nixl",
+        skip_building_wheel=True,
+        configure_only=True,
+        generate_fmha=True,
+        # The DLFW base image ships no libnvrtc_static.a, so the default
+        # CUDA::nvrtc_static target does not exist. The wheel builds get
+        # NVRTC_DYNAMIC_LINKING=ON implicitly (via ENABLE_BOLT_COMPATIBLE);
+        # this test-time build has no BOLT, so ask for it explicitly.
+        nvrtc_dynamic_linking=True,
+    )
 
-@pytest.fixture(scope="session")
-def build_google_tests(request, build_dir):
-
-    cuda_arch = f"{request.param}-real"
-
-    print(f"Using CUDA arch: {cuda_arch}")
-
-    build_trt_llm(cuda_architectures=cuda_arch,
-                  job_count=12,
-                  use_ccache=True,
-                  clean=True,
-                  generator="Ninja",
-                  trt_root="/usr/local/tensorrt",
-                  nixl_root="/opt/nvidia/nvda_nixl",
-                  skip_building_wheel=True)
-
-    make_google_tests = [
-        "cmake",
-        "--build",
-        ".",
-        "--config",
-        "Release",
-        "-j",
-        "--target",
-        "google-tests",
-    ]
-
-    _cpp.run_command(make_google_tests, cwd=build_dir, timeout=300)
+    build_dir = _cpp.find_build_dir(build_type)
+    _cpp.run_command(
+        [
+            "cmake", "--build",
+            str(build_dir), "--config", build_type, "--parallel", "12",
+            "--target", *targets
+        ],
+        cwd=build_dir,
+        env=_os.environ,
+    )
 
 
-@pytest.fixture(scope="session")
-def build_benchmarks(build_google_tests, build_dir):
-
-    make_benchmarks = [
-        "cmake",
-        "--build",
-        ".",
-        "--config",
-        "Release",
-        "-j",
-        "--target",
-        "benchmarks",
-    ]
-
-    _cpp.run_command(make_benchmarks, cwd=build_dir, timeout=300)
+# The (CUDA arch, build type) pairs _build_standalone_gtest has configured in this session.
+_configured_standalone_builds: set[tuple[str, str]] = set()
 
 
-@pytest.fixture(scope="session")
-def prepare_model(
-    root_dir,
-    cpp_resources_dir,
-    python_exe,
-    model_cache_arg,
-    install_additional_requirements,
-):
+def _build_standalone_gtest(cuda_arch: str, build_type: str,
+                            target: str) -> None:
+    """Build only the given gtest target, configuring once per CUDA arch and build type."""
+    _logger.info(f"Using CUDA arch: {cuda_arch}")
 
-    def _prepare(model_name: str, run_fp8=False):
-        install_additional_requirements(model_name)
-
-        start_time = time.time()
-
-        _cpp.prepare_model_tests(
-            model_name=model_name,
-            python_exe=python_exe,
-            root_dir=root_dir,
-            resources_dir=cpp_resources_dir,
-            model_cache_arg=model_cache_arg,
+    if (cuda_arch, build_type) not in _configured_standalone_builds:
+        build_trt_llm(
+            build_type=build_type,
+            cuda_architectures=cuda_arch,
+            job_count=12,
+            use_ccache=True,
+            generator="Ninja",
+            nixl_root="/opt/nvidia/nvda_nixl",
+            skip_building_wheel=True,
+            configure_only=True,
+            # Same reason as build_google_tests: no libnvrtc_static.a in the DLFW
+            # base image, and this build has no BOLT to turn dynamic linking on.
+            nvrtc_dynamic_linking=True,
         )
+        _configured_standalone_builds.add((cuda_arch, build_type))
 
-        duration = time.time() - start_time
-        print(f"Built model: {model_name}")
-        print(f"Duration: {duration} seconds")
+    build_dir = _cpp.find_build_dir(build_type)
+    _cpp.run_command(
+        [
+            "cmake",
+            "--build",
+            str(build_dir),
+            "--config",
+            build_type,
+            "--parallel",
+            "12",
+            "--target",
+            target,
+        ],
+        cwd=build_dir,
+        env=_os.environ,
+        timeout=1800,
+    )
 
-    return _prepare
+
+@pytest.fixture(scope="session")
+def build_kv_cache_compression_tests(request: pytest.FixtureRequest,
+                                     build_type: str) -> None:
+    """Build only the NVFP4 cold-page kernel gtest and the libraries it links.
+
+    This skips the full-library build that build_google_tests pays for.
+    """
+    if _cpp.prepare_test_bundle(build_type):
+        return
+
+    _build_standalone_gtest(f"{request.param}", build_type,
+                            "nvfp4ColdPageKernelsTest")
+
+
+@pytest.fixture(scope="session")
+def build_haloq_planner_tests(request: pytest.FixtureRequest,
+                              build_type: str) -> None:
+    """Build only the HALO-Q planner gtest, which links just the CUDA runtime."""
+    if _cpp.prepare_test_bundle(build_type):
+        return
+
+    _build_standalone_gtest(f"{request.param}", build_type,
+                            "moeRebalanceHaloQTest")
+
+
+@pytest.fixture(scope="session")
+def build_fmha_head104_tests(request: pytest.FixtureRequest,
+                             build_type: str) -> None:
+    """Build the packed-QKV numerical regression and its native library."""
+    if _cpp.prepare_test_bundle(build_type):
+        return
+
+    cuda_arch = f"{request.param}"
+    _logger.info(f"Using CUDA arch: {cuda_arch}")
+    build_trt_llm(
+        build_type=build_type,
+        cuda_architectures=cuda_arch,
+        job_count=12,
+        use_ccache=True,
+        generator="Ninja",
+        nixl_root="/opt/nvidia/nvda_nixl",
+        skip_building_wheel=True,
+        configure_only=True,
+        # Same reason as build_google_tests: no libnvrtc_static.a in the DLFW
+        # base image, and this build has no BOLT to turn dynamic linking on.
+        nvrtc_dynamic_linking=True,
+        # This target tests the generator's head-104 kernels, so never reuse
+        # sources left by an earlier generation (unchanged files are not
+        # rewritten, so nothing rebuilds needlessly).
+        generate_fmha=True,
+    )
+    build_dir = _cpp.find_build_dir(build_type)
+    _cpp.run_command(
+        [
+            "cmake",
+            "--build",
+            str(build_dir),
+            "--config",
+            build_type,
+            "--parallel",
+            "12",
+            "--target",
+            "fmhaHead104Test",
+        ],
+        cwd=build_dir,
+        env=_os.environ,
+        timeout=2700,
+    )
 
 
 @pytest.fixture(scope="function", autouse=True)
-def keep_log_files(llm_root):
-    "Backup previous cpp test results when run multiple ctest"
-    results_dir = f"{llm_root}/cpp/build"
+def keep_log_files(build_dir):
+    """Backup previous cpp test results when run multiple ctest invocations."""
+    results_dir = build_dir
 
     yield
 
-    backup_dir = f"{llm_root}/cpp/build_backup"
-    _os.makedirs(backup_dir, exist_ok=True)
-    # Copy XML files to backup directory
-    xml_files = glob.glob(f"{results_dir}/*.xml")
+    build_parent_dir = build_dir.parent
+    backup_dir_name = build_dir.name + "_backup"
+    backup_dir = build_parent_dir / backup_dir_name
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    # Copy XML files from all subdirectories to backup directory
+    xml_files = list(results_dir.rglob("*.xml"))
     if xml_files:
         for xml_file in xml_files:
             try:

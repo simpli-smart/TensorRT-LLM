@@ -1,18 +1,21 @@
-from tensorrt_llm._tensorrt_engine import LLM
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from tensorrt_llm import LLM
 from tensorrt_llm.llmapi.utils import (download_hf_model,
                                        download_hf_pretrained_config)
 
 # isort: off
-from .test_llm import llama_model_path
+from .model_paths import llama_model_path
 # isort: on
 
 prompts = ["A B C"]
 
-model_name = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+model_name = "Qwen/Qwen3-0.6B"
 
 
 def test_llm_with_model_downloaded():
-    llm = LLM(model=model_name, enable_build_cache=True)
+    llm = LLM(model=model_name)
     for output in llm.generate(prompts):
         print(output)
 

@@ -1,10 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from itertools import chain
 from typing import List
 
 import torch
 
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm._torch.pyexecutor.context_logits_plan import \
+    store_context_logits
+from tensorrt_llm._torch.pyexecutor.llm_request import (LlmRequest,
+                                                        LlmRequestState)
 from tensorrt_llm._utils import nvtx_range
-from tensorrt_llm.logger import logger
 
 
 class HandleLogits:
@@ -16,9 +22,10 @@ class HandleLogits:
         context_requests: List[LlmRequest],
         generation_requests: List[LlmRequest],
         logits: torch.Tensor,
-        num_context_logits_prefix_sum: List[int],
-        max_num_sequences: int,
         beam_width: int,
+        num_context_logits_prefix_sum: list[int],
+        context_logits_handled: bool = False,
+        full_context_logits: torch.Tensor | None = None,
     ):
         """Handles context and generation logits for a batch of requests.
 
@@ -26,23 +33,35 @@ class HandleLogits:
             context_requests: List of context requests to process
             generation_requests: List of generation requests to process
             logits: Input logits tensor
-            num_context_logits_prefix_sum: Prefix sum of context logits for each request
-            max_num_sequences: Maximum number of sequences to process
             beam_width: Beam width for the generation requests
+            num_context_logits_prefix_sum: Prefix sum of the logits
+            context_logits_handled: Whether ``logits`` holds one row per context
+                request, with the context logits stored elsewhere
+            full_context_logits: Every-token logits of the step, whose context
+                logits are stored here, when the forward copied the sampling
+                rows out of them
         """
-        # Copy logits into decoderBuffers.logits
+        if not any(r.py_return_context_logits or r.py_return_generation_logits
+                   for r in chain(context_requests, generation_requests)):
+            return
+
+        if full_context_logits is not None:
+            logits_begin = 0
+            for llm_req in context_requests:
+                logits_end = logits_begin + llm_req.context_chunk_size
+                if llm_req.py_return_context_logits:
+                    store_context_logits(
+                        llm_req, full_context_logits[logits_begin:logits_end])
+                logits_begin = logits_end
+
+        # Copy logits into the per-request logits buffers
         for batch_index, llm_req in enumerate(context_requests):
             logits_begin = num_context_logits_prefix_sum[batch_index]
             logits_end = num_context_logits_prefix_sum[batch_index + 1]
 
-            if llm_req.py_return_context_logits:
-                if llm_req.prepopulated_prompt_len > 0:
-                    logger.warning(
-                        f"Because of KV cache reuse, not all context logits could be produced for request {llm_req.request_id}."
-                    )
+            if llm_req.py_return_context_logits and not context_logits_handled:
                 context_logits_device_view = logits[logits_begin:logits_end]
-                llm_req.py_result.append_context_logits(
-                    context_logits_device_view)
+                store_context_logits(llm_req, context_logits_device_view)
 
             if llm_req.py_return_generation_logits and llm_req.is_last_context_chunk:
                 # Get the logits from the last context token and draft tokens
@@ -57,6 +76,15 @@ class HandleLogits:
 
         total_context_logits = num_context_logits_prefix_sum[-1]
         for batch_index, llm_req in enumerate(generation_requests):
+            if llm_req.state == LlmRequestState.GENERATION_COMPLETE:
+                # With the overlap scheduler, a request that stopped on its
+                # previous token (end id, stop words) is still in this batch,
+                # and its logits stop here. Keep its last stored row: no extra
+                # row follows for exclude_last_generation_logits to drop.
+                if llm_req.py_return_generation_logits:
+                    llm_req.set_exclude_last_generation_logits(False)
+                continue
+
             logits_begin = total_context_logits + batch_index * beam_width
             logits_end = logits_begin + beam_width
 
@@ -64,3 +92,8 @@ class HandleLogits:
                 logits_view = logits[logits_begin:logits_end].reshape(
                     1, beam_width, -1)
                 llm_req.py_result.append_generation_logits(logits_view)
+
+        # Finalize any remaining logits transfers for all requests in chunked mode
+        for llm_req in chain(context_requests, generation_requests):
+            if llm_req.py_use_chunked_generation_logits and llm_req.py_return_generation_logits:
+                llm_req.py_result.transfer_remaining_device_logits()

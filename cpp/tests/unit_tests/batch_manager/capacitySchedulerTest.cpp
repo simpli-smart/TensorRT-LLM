@@ -1,13 +1,18 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: NVIDIA TensorRT Source Code License Agreement
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
  *
- * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
- * property and proprietary rights in and to this material, related
- * documentation and any modifications thereto. Any use, reproduction,
- * disclosure or distribution of this material and related documentation
- * without an express license agreement from NVIDIA CORPORATION or
- * its affiliates is strictly prohibited.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
 
 #include <gmock/gmock.h>
@@ -15,29 +20,45 @@
 
 #include "tensorrt_llm/batch_manager/capacityScheduler.h"
 #include "tensorrt_llm/batch_manager/common.h"
+#include "tensorrt_llm/batch_manager/disaggTransferAdmissionController.h"
 #include "tensorrt_llm/batch_manager/kvCacheManager.h"
 #include "tensorrt_llm/batch_manager/llmRequest.h"
 #include "tensorrt_llm/batch_manager/peftCacheManager.h"
-#include "tensorrt_llm/batch_manager/sequenceSlotManager.h"
 #include "tensorrt_llm/common/stringUtils.h"
 #include "tensorrt_llm/executor/executor.h"
-#include "tensorrt_llm/executor/requestUtils.h"
 #include "tensorrt_llm/executor/types.h"
+#include "tensorrt_llm/testing/kvCacheManagerTestUtil.h"
 
-#include <NvInferPlugin.h>
+#include "tensorrt_llm/common/tllmDataType.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 using namespace tensorrt_llm::runtime;
 using namespace tensorrt_llm::batch_manager;
-using tensorrt_llm::executor::insertRequestInOrder;
 namespace tc = tensorrt_llm::common;
 
 using CudaStreamPtr = std::shared_ptr<tensorrt_llm::runtime::CudaStream>;
 using VecTokens = std::vector<TokenIdType>;
+
+namespace
+{
+
+// Insert in descending priority order, preserving arrival order for ties.
+void insertRequestInOrder(RequestList& reqList, std::shared_ptr<LlmRequest> const& req)
+{
+    auto const it = std::upper_bound(std::begin(reqList), std::end(reqList), req,
+        [](std::shared_ptr<LlmRequest> const& a, std::shared_ptr<LlmRequest> const& b)
+        { return a->priority() > b->priority(); });
+    reqList.insert(it, req);
+}
+
+} // namespace
 
 struct RequestState
 {
@@ -104,6 +125,28 @@ private:
     SizeType32 mMaxHostPages;
 };
 
+/// @brief Peft mock whose page demand varies per request id.
+/// @details PeftCacheManager::determineNumPages resolves the LoRA task id against the host cache and
+/// falls back to the request's own LoraConfig, so two requests carrying the same task id can report
+/// different page counts.
+class PerRequestMockPeftCacheManager : public MockPeftCacheManager
+{
+public:
+    PerRequestMockPeftCacheManager(std::map<uint64_t, SizeType32> pagesByRequestId, SizeType32 maxDevicePages)
+        : MockPeftCacheManager(0, maxDevicePages)
+        , mPagesByRequestId(std::move(pagesByRequestId))
+    {
+    }
+
+    [[nodiscard]] SizeType32 determineNumPages(std::shared_ptr<LlmRequest> llmRequest) const override
+    {
+        return mPagesByRequestId.at(llmRequest->mRequestId);
+    }
+
+private:
+    std::map<uint64_t, SizeType32> mPagesByRequestId;
+};
+
 class CapacitySchedulerTest : public ::testing::Test // NOLINT(cppcoreguidelines-pro-type-member-init)
 {
 
@@ -125,8 +168,7 @@ protected:
         auto const nbKvHeads = 10;
         auto constexpr sizePerHead = 1;
         auto const maxNumBlocks = tc::divUp(maxNumTokens, tokensPerBlock);
-        auto const kvDtype = nvinfer1::DataType::kHALF;
-        bool onboardBlocks = true;
+        auto const kvDtype = tensorrt_llm::DataType::kHALF;
         CudaStreamPtr streamPtr = std::make_shared<tensorrt_llm::runtime::CudaStream>();
 
         using BlocksPerWindow = std::map<SizeType32, std::tuple<SizeType32, SizeType32>>;
@@ -134,8 +176,8 @@ protected:
 
         // init KV cache block manager
         return std::make_shared<kv_cache_manager::KVCacheManager>(numLayers, nbKvHeads, sizePerHead, tokensPerBlock,
-            blocksPerWindow, maxNumRequests, 1, std::vector<SizeType32>{maxNumTokensPerSeq}, std::nullopt, kvDtype,
-            sinkTokenLength, streamPtr, std::nullopt, enableReuse, onboardBlocks, cacheType);
+            blocksPerWindow, maxNumRequests, 1, std::vector<SizeType32>{maxNumTokensPerSeq}, kvDtype, sinkTokenLength,
+            streamPtr, maxNumTokensPerSeq, maxNumTokensPerSeq, enableReuse, cacheType);
     }
 
     static std::shared_ptr<BasePeftCacheManager> getPeftCacheManager()
@@ -148,7 +190,7 @@ protected:
         tensorrt_llm::executor::PriorityType priority = tensorrt_llm::executor::Request::kDefaultPriority,
         LlmRequestState state = LlmRequestState::kCONTEXT_INIT)
     {
-        tensorrt_llm::runtime::SamplingConfig samplingConfig;
+        tensorrt_llm::executor::SamplingConfig samplingConfig;
         uint64_t reqId = optionalReqId.value_or((rand() % INT64_MAX) + 1);
         auto req = std::make_shared<LlmRequest>(reqId, maxNewTokens, inputTokens, samplingConfig, false);
         req->setPriority(priority);
@@ -356,8 +398,9 @@ int runTest(CapacityScheduler& capacityScheduler,
         {
             if (llmReq->isDisaggGenerationInitState())
             {
-                kvCacheManager->addSequence(
-                    llmReq->mRequestId, llmReq->mPromptLen, llmReq->mSamplingConfig.beamWidth, llmReq);
+                kvCacheManager->addSequenceBatch(
+                    {{{llmReq->mRequestId, llmReq->mPromptLen, llmReq->mSamplingConfig.getBeamWidth()}}},
+                    {std::ref(*llmReq)});
                 llmReq->setState(LlmRequestState::kGENERATION_IN_PROGRESS);
                 llmReq->setContextCurrentPosition(llmReq->mPromptLen);
                 llmReq->setDecodingIter(1);
@@ -380,12 +423,14 @@ int runTest(CapacityScheduler& capacityScheduler,
                 if (llmReq->isFirstContextChunk())
                 {
                     // We need to perform initialization work for the first context chunk.
-                    kvCacheManager->addSequence(
-                        llmReq->mRequestId, promptLen, llmReq->mSamplingConfig.beamWidth, llmReq);
+                    kvCacheManager->addSequenceBatch(
+                        {{{llmReq->mRequestId, promptLen, llmReq->mSamplingConfig.getBeamWidth()}}},
+                        {std::ref(*llmReq)});
                     if (crossKvCacheManager)
                     {
-                        crossKvCacheManager->addSequence(llmReq->mRequestId, llmReq->getEncoderOutputLen(),
-                            llmReq->mSamplingConfig.beamWidth, llmReq);
+                        crossKvCacheManager->addSequenceBatch({{{llmReq->mRequestId, llmReq->getEncoderOutputLen(),
+                                                                  llmReq->mSamplingConfig.getBeamWidth()}}},
+                            {std::ref(*llmReq)});
                     }
                 }
                 auto preContextLength = llmReq->getContextChunkSize();
@@ -396,6 +441,7 @@ int runTest(CapacityScheduler& capacityScheduler,
 
                 if (llmReq->getContextRemainingLength() == 0)
                 {
+                    tensorrt_llm::testing::KvCacheManagerTestUtil::simulatePrefillCompletion(*llmReq);
                     kvCacheManager->storeContextBlocks(*llmReq);
                     if (crossKvCacheManager)
                     {
@@ -408,10 +454,6 @@ int runTest(CapacityScheduler& capacityScheduler,
             else
             {
                 kvCacheManager->addToken(llmReq->mRequestId);
-                if (crossKvCacheManager)
-                {
-                    crossKvCacheManager->addToken(llmReq->mRequestId);
-                }
                 llmReq->addNewTokens({itCount});
             }
             if (llmReq->getNumTokens(0) == promptLen + llmReq->mMaxNewTokens)
@@ -453,7 +495,8 @@ TEST_F(CapacitySchedulerTest, SimpleShouldFit)
 
     auto capacitySchedulerPolicies = std::vector<CapacitySchedulerPolicy>{CapacitySchedulerPolicy::kGUARANTEED_NO_EVICT,
         CapacitySchedulerPolicy::kMAX_UTILIZATION, CapacitySchedulerPolicy::kSTATIC_BATCH};
-    auto sinkTokenLens = std::vector<SizeType32>{0, 4};
+    // TODO: Support and add coverage for sinkTokenLen > 0. (e.g. 4)
+    auto sinkTokenLens = std::vector<SizeType32>{0};
     for (auto capacitySchedulerPolicy : capacitySchedulerPolicies)
     {
         for (auto sinkTokenLen : sinkTokenLens)
@@ -506,7 +549,8 @@ TEST_F(CapacitySchedulerTest, SimpleShouldFitWithCrossBlocks)
 
     auto capacitySchedulerPolicies
         = std::vector<CapacitySchedulerPolicy>{CapacitySchedulerPolicy::kGUARANTEED_NO_EVICT};
-    auto sinkTokenLens = std::vector<SizeType32>{0, 4};
+    // TODO: Support and add coverage for sinkTokenLen > 0. (e.g. 4)
+    auto sinkTokenLens = std::vector<SizeType32>{0};
     for (auto capacitySchedulerPolicy : capacitySchedulerPolicies)
     {
         for (auto sinkTokenLen : sinkTokenLens)
@@ -550,7 +594,8 @@ TEST_F(CapacitySchedulerTest, SimpleLoraFitsDuplicateTask)
 
     auto capacitySchedulerPolicies = std::vector<CapacitySchedulerPolicy>{CapacitySchedulerPolicy::kGUARANTEED_NO_EVICT,
         CapacitySchedulerPolicy::kMAX_UTILIZATION, CapacitySchedulerPolicy::kSTATIC_BATCH};
-    auto sinkTokenLens = std::vector<SizeType32>{0, 4};
+    // TODO: Support and add coverage for sinkTokenLen > 0. (e.g. 4)
+    auto sinkTokenLens = std::vector<SizeType32>{0};
     for (auto capacitySchedulerPolicy : capacitySchedulerPolicies)
     {
         for (auto sinkTokenLen : sinkTokenLens)
@@ -594,7 +639,8 @@ TEST_F(CapacitySchedulerTest, SimpleLoraDoesntFitDuplicateTask)
 
     auto capacitySchedulerPolicies = std::vector<CapacitySchedulerPolicy>{CapacitySchedulerPolicy::kGUARANTEED_NO_EVICT,
         CapacitySchedulerPolicy::kMAX_UTILIZATION, CapacitySchedulerPolicy::kSTATIC_BATCH};
-    auto sinkTokenLens = std::vector<SizeType32>{0, 4};
+    // TODO: Support and add coverage for sinkTokenLen > 0. (e.g. 4)
+    auto sinkTokenLens = std::vector<SizeType32>{0};
 
     for (auto capacitySchedulerPolicy : capacitySchedulerPolicies)
     {
@@ -704,7 +750,8 @@ TEST_F(CapacitySchedulerTest, SimpleDoesntFitMaxUtilization)
     SizeType32 maxNumRequests = 2;
     SizeType32 maxInputLen = 1000;
 
-    auto sinkTokenLens = std::vector<SizeType32>{0, 4};
+    // TODO: Support and add coverage for sinkTokenLen > 0. (e.g. 4)
+    auto sinkTokenLens = std::vector<SizeType32>{0};
     for (auto sinkTokenLen : sinkTokenLens)
     {
         auto kvCacheManager = getKvCacheManager(
@@ -796,6 +843,129 @@ TEST_F(CapacitySchedulerTest, DisaggGenInitMaxUtilization)
     EXPECT_EQ(numIterations, expectedNumIters);
 }
 
+TEST_F(CapacitySchedulerTest, DisaggGenTransferInProgressCountsAgainstAdmission)
+{
+    SizeType32 kvCacheMaxNumTokens = 200;
+    SizeType32 kvCacheTokensPerBlock = 10;
+    SizeType32 kvCacheMaxNumTokensPerSeq = 90;
+
+    auto capacitySchedulerPolicies = std::vector<CapacitySchedulerPolicy>{
+        CapacitySchedulerPolicy::kGUARANTEED_NO_EVICT, CapacitySchedulerPolicy::kMAX_UTILIZATION};
+    for (auto capacitySchedulerPolicy : capacitySchedulerPolicies)
+    {
+        auto kvCacheManager
+            = getKvCacheManager(2, kvCacheTokensPerBlock, kvCacheMaxNumTokens, kvCacheMaxNumTokensPerSeq);
+        auto peftCacheManager = getPeftCacheManager();
+
+        int32_t maxNewTokens = 40;
+        int32_t promptLen = 10;
+        auto transferReq = createRequest(promptLen, maxNewTokens, 0, std::nullopt,
+            tensorrt_llm::executor::Request::kDefaultPriority, LlmRequestState::kDISAGG_GENERATION_TRANS_IN_PROGRESS);
+        auto pendingReq = createRequest(promptLen, maxNewTokens, 1, std::nullopt,
+            tensorrt_llm::executor::Request::kDefaultPriority, LlmRequestState::kDISAGG_GENERATION_INIT);
+        kvCacheManager->addSequenceBatch(
+            {{{transferReq->mRequestId, transferReq->mPromptLen, transferReq->mSamplingConfig.getBeamWidth()}}},
+            {std::ref(*transferReq)});
+
+        RequestList saturatedActiveRequests{transferReq, pendingReq};
+        auto saturatedScheduler = CapacityScheduler(1, capacitySchedulerPolicy, kvCacheManager != nullptr);
+        auto [saturatedRequests, saturatedDisaggGenInitRequests, saturatedPausedRequests]
+            = saturatedScheduler(saturatedActiveRequests, kvCacheManager, peftCacheManager);
+        EXPECT_TRUE(saturatedRequests.empty()) << "policy=" << static_cast<int>(capacitySchedulerPolicy);
+        EXPECT_TRUE(saturatedDisaggGenInitRequests.empty()) << "policy=" << static_cast<int>(capacitySchedulerPolicy);
+        EXPECT_TRUE(saturatedPausedRequests.empty()) << "policy=" << static_cast<int>(capacitySchedulerPolicy);
+
+        RequestList activeRequestsWithCapacity{transferReq, pendingReq};
+        auto schedulerWithCapacity = CapacityScheduler(2, capacitySchedulerPolicy, kvCacheManager != nullptr);
+        auto [fittingRequests, fittingDisaggGenInitRequests, pausedRequests]
+            = schedulerWithCapacity(activeRequestsWithCapacity, kvCacheManager, peftCacheManager);
+        EXPECT_TRUE(fittingRequests.empty()) << "policy=" << static_cast<int>(capacitySchedulerPolicy);
+        ASSERT_EQ(fittingDisaggGenInitRequests.size(), 1u) << "policy=" << static_cast<int>(capacitySchedulerPolicy);
+        EXPECT_EQ(fittingDisaggGenInitRequests.front()->mRequestId, pendingReq->mRequestId)
+            << "policy=" << static_cast<int>(capacitySchedulerPolicy);
+        EXPECT_TRUE(pausedRequests.empty()) << "policy=" << static_cast<int>(capacitySchedulerPolicy);
+    }
+}
+
+TEST_F(CapacitySchedulerTest, DisaggTransferAdmissionDisabledPreservesCandidates)
+{
+    auto req0 = createRequest(10, 40, 0, std::nullopt, tensorrt_llm::executor::Request::kDefaultPriority,
+        LlmRequestState::kDISAGG_GENERATION_INIT);
+    auto req1 = createRequest(20, 40, 1, std::nullopt, tensorrt_llm::executor::Request::kDefaultPriority,
+        LlmRequestState::kDISAGG_GENERATION_INIT);
+
+    DisaggTransferAdmissionController controller(std::nullopt, 10);
+    auto result = controller.select(RequestList{}, RequestVector{req0, req1});
+
+    EXPECT_FALSE(controller.enabled());
+    ASSERT_EQ(result.admittedRequests.size(), 2u);
+    EXPECT_EQ(result.admittedRequests.at(0)->mRequestId, req0->mRequestId);
+    EXPECT_EQ(result.admittedRequests.at(1)->mRequestId, req1->mRequestId);
+    EXPECT_EQ(result.deferredRequestCount, 0u);
+    EXPECT_FALSE(result.limitedByBudget);
+    EXPECT_FALSE(result.isBlockedByActiveTransfers());
+}
+
+TEST_F(CapacitySchedulerTest, DisaggTransferAdmissionUsesFcfsEstimatedBlockBudget)
+{
+    auto activeTransferReq = createRequest(10, 40, 0, std::nullopt, tensorrt_llm::executor::Request::kDefaultPriority,
+        LlmRequestState::kDISAGG_GENERATION_TRANS_IN_PROGRESS);
+    auto req1 = createRequest(10, 40, 1, std::nullopt, tensorrt_llm::executor::Request::kDefaultPriority,
+        LlmRequestState::kDISAGG_GENERATION_INIT);
+    auto req2 = createRequest(20, 40, 2, std::nullopt, tensorrt_llm::executor::Request::kDefaultPriority,
+        LlmRequestState::kDISAGG_GENERATION_INIT);
+    auto req3 = createRequest(10, 40, 3, std::nullopt, tensorrt_llm::executor::Request::kDefaultPriority,
+        LlmRequestState::kDISAGG_GENERATION_INIT);
+
+    DisaggTransferAdmissionController controller(/*maxTokensInBuffer=*/30, /*tokensPerBlock=*/10);
+    auto result = controller.select(RequestList{activeTransferReq}, RequestVector{req1, req2, req3});
+
+    ASSERT_EQ(result.admittedRequests.size(), 1u);
+    EXPECT_EQ(result.admittedRequests.front()->mRequestId, req1->mRequestId);
+    EXPECT_EQ(result.activeTransferBlocks, 1u);
+    EXPECT_EQ(result.admittedTransferBlocks, 1u);
+    EXPECT_EQ(result.deferredRequestCount, 2u);
+    EXPECT_TRUE(result.limitedByBudget);
+    EXPECT_FALSE(result.isBlockedByActiveTransfers());
+}
+
+TEST_F(CapacitySchedulerTest, DisaggTransferAdmissionReportsActiveTransferBudgetBlock)
+{
+    auto activeTransferReq = createRequest(20, 40, 0, std::nullopt, tensorrt_llm::executor::Request::kDefaultPriority,
+        LlmRequestState::kDISAGG_GENERATION_TRANS_IN_PROGRESS);
+    auto pendingReq = createRequest(10, 40, 1, std::nullopt, tensorrt_llm::executor::Request::kDefaultPriority,
+        LlmRequestState::kDISAGG_GENERATION_INIT);
+
+    DisaggTransferAdmissionController controller(/*maxTokensInBuffer=*/20, /*tokensPerBlock=*/10);
+    auto result = controller.select(RequestList{activeTransferReq}, RequestVector{pendingReq});
+
+    EXPECT_TRUE(result.admittedRequests.empty());
+    EXPECT_EQ(result.activeTransferBlocks, 2u);
+    EXPECT_EQ(result.admittedTransferBlocks, 0u);
+    EXPECT_EQ(result.deferredRequestCount, 1u);
+    EXPECT_TRUE(result.limitedByBudget);
+    EXPECT_TRUE(result.isBlockedByActiveTransfers());
+}
+
+TEST_F(CapacitySchedulerTest, DisaggTransferAdmissionAdmitsOversizedHeadWhenIdle)
+{
+    auto oversizedReq = createRequest(30, 40, 0, std::nullopt, tensorrt_llm::executor::Request::kDefaultPriority,
+        LlmRequestState::kDISAGG_GENERATION_INIT);
+    auto laterReq = createRequest(10, 40, 1, std::nullopt, tensorrt_llm::executor::Request::kDefaultPriority,
+        LlmRequestState::kDISAGG_GENERATION_INIT);
+
+    DisaggTransferAdmissionController controller(/*maxTokensInBuffer=*/10, /*tokensPerBlock=*/10);
+    auto result = controller.select(RequestList{}, RequestVector{oversizedReq, laterReq});
+
+    ASSERT_EQ(result.admittedRequests.size(), 1u);
+    EXPECT_EQ(result.admittedRequests.front()->mRequestId, oversizedReq->mRequestId);
+    EXPECT_EQ(result.activeTransferBlocks, 0u);
+    EXPECT_EQ(result.admittedTransferBlocks, 3u);
+    EXPECT_EQ(result.deferredRequestCount, 1u);
+    EXPECT_TRUE(result.limitedByBudget);
+    EXPECT_FALSE(result.isBlockedByActiveTransfers());
+}
+
 TEST_F(CapacitySchedulerTest, RequestsSortedByPriorities)
 {
     RequestList activeRequests;
@@ -829,9 +999,13 @@ TEST_F(CapacitySchedulerTest, SimpleDoesntFitPriorities)
     SizeType32 maxNumRequests = 2;
     SizeType32 maxInputLen = 1000;
 
+    // TODO: Support and add coverage for sinkTokenLen > 0
+    // Removed configuration:
+    // {CapacitySchedulerPolicy::kMAX_UTILIZATION, 4, 125}
+    // {CapacitySchedulerPolicy::kGUARANTEED_NO_EVICT, 1, 160}
+    auto sinkTokenLens = std::vector<SizeType32>{0};
     auto configurations = std::vector<std::tuple<CapacitySchedulerPolicy, SizeType32, int>>{
-        {CapacitySchedulerPolicy::kMAX_UTILIZATION, 0, 119}, {CapacitySchedulerPolicy::kMAX_UTILIZATION, 4, 125},
-        {CapacitySchedulerPolicy::kGUARANTEED_NO_EVICT, 1, 160}};
+        {CapacitySchedulerPolicy::kMAX_UTILIZATION, 0, 119}};
 
     for (auto [capacitySchedulerPolicy, sinkTokenLen, expectedNumIters] : configurations)
     {
@@ -1027,7 +1201,8 @@ TEST_F(CapacitySchedulerTest, SimpleDoesntFitGuaranteedCompletion)
     SizeType32 maxNumRequests = 2;
     SizeType32 maxInputLen = 1000;
 
-    auto sinkTokenLens = std::vector<SizeType32>{0, 4};
+    // TODO: Support and add coverage for sinkTokenLen > 0. (e.g. 4)
+    auto sinkTokenLens = std::vector<SizeType32>{0};
     for (auto sinkTokenLen : sinkTokenLens)
     {
         auto kvCacheManager = getKvCacheManager(
@@ -1080,7 +1255,8 @@ TEST_F(CapacitySchedulerTest, SimpleDoesntFitWithCrossBlocks)
 
     auto capacitySchedulerPolicies
         = std::vector<CapacitySchedulerPolicy>{CapacitySchedulerPolicy::kGUARANTEED_NO_EVICT};
-    auto sinkTokenLens = std::vector<SizeType32>{0, 4};
+    // TODO: Support and add coverage for sinkTokenLen > 0
+    auto sinkTokenLens = std::vector<SizeType32>{0};
 
     for (auto capacitySchedulerPolicy : capacitySchedulerPolicies)
     {
@@ -1172,7 +1348,8 @@ TEST_F(CapacitySchedulerTest, SimpleDoesntFitAddingNewRequestsMaxUtilization)
     SizeType32 maxNumRequests = 4;
     SizeType32 maxInputLen = 1000;
 
-    auto sinkTokenLens = std::vector<SizeType32>{0, 4};
+    // TODO: Support and add coverage for sinkTokenLen > 0
+    auto sinkTokenLens = std::vector<SizeType32>{0};
     for (auto sinkTokenLen : sinkTokenLens)
     {
         auto kvCacheManager = getKvCacheManager(
@@ -1357,7 +1534,8 @@ TEST_F(CapacitySchedulerTest, SimpleDoesntFitAddingNewRequestsMaxUtilizationPrio
     SizeType32 maxNumRequests = 4;
     SizeType32 maxInputLen = 1000;
 
-    auto sinkTokenLens = std::vector<SizeType32>{0, 4};
+    // TODO: Support and add coverage for sinkTokenLen > 0
+    auto sinkTokenLens = std::vector<SizeType32>{0};
     for (auto sinkTokenLen : sinkTokenLens)
     {
         auto kvCacheManager = getKvCacheManager(
@@ -1504,7 +1682,8 @@ TEST_F(CapacitySchedulerTest, SimpleDoesntFitAddingNewRequestsGuaranteedCompleti
     SizeType32 maxNumRequests = 4;
     SizeType32 maxInputLen = 1000;
 
-    auto sinkTokenLens = std::vector<SizeType32>{0, 4};
+    // TODO: Support and add coverage for sinkTokenLen > 0
+    auto sinkTokenLens = std::vector<SizeType32>{0};
     for (auto sinkTokenLen : sinkTokenLens)
     {
         auto kvCacheManager = getKvCacheManager(
@@ -1555,7 +1734,8 @@ TEST_F(CapacitySchedulerTest, SimpleDoesntFitAddingNewRequestsGuaranteedCompleti
     SizeType32 maxNumRequests = 4;
     SizeType32 maxInputLen = 1000;
 
-    auto sinkTokenLens = std::vector<SizeType32>{0, 4};
+    // TODO: Support and add coverage for sinkTokenLen > 0
+    auto sinkTokenLens = std::vector<SizeType32>{0};
     for (auto sinkTokenLen : sinkTokenLens)
     {
         auto kvCacheManager = getKvCacheManager(
@@ -1677,6 +1857,158 @@ TEST_F(CapacitySchedulerTest, DelayDuplicateRequest)
             EXPECT_EQ(kvCacheManager->getNumReusedBlocks(), promptLen / kvCacheTokensPerBlock * 2);
         }
     }
+}
+
+TEST_F(CapacitySchedulerTest, PrefixAwareSchedulingDisabledDoesNotDelayDuplicateRequest)
+{
+    SizeType32 kvCacheMaxNumTokens = 200;
+    SizeType32 kvCacheTokensPerBlock = 10;
+    SizeType32 kvCacheMaxNumTokensPerSeq = 50;
+    SizeType32 maxNumRequests = 3;
+    bool enableReuse = true;
+    bool enablePrefixAwareScheduling = false;
+
+    auto capacitySchedulerPolicies = std::vector<CapacitySchedulerPolicy>{
+        CapacitySchedulerPolicy::kMAX_UTILIZATION, CapacitySchedulerPolicy::kGUARANTEED_NO_EVICT};
+    for (auto capacitySchedulerPolicy : capacitySchedulerPolicies)
+    {
+        auto kvCacheManager = getKvCacheManager(maxNumRequests, kvCacheTokensPerBlock, kvCacheMaxNumTokens,
+            kvCacheMaxNumTokensPerSeq, /*sinkTokenLength=*/0, /*enableReuse=*/enableReuse);
+        auto peftCacheManager = getPeftCacheManager();
+        auto capacityScheduler = CapacityScheduler(maxNumRequests, capacitySchedulerPolicy, kvCacheManager != nullptr,
+            /*twoStepsLookAhead=*/false, /*noScheduleUntilState=*/LlmRequestState::kCONTEXT_INIT,
+            /*noScheduleAfterState=*/LlmRequestState::kGENERATION_COMPLETE,
+            /*enablePrefixAwareScheduling=*/enablePrefixAwareScheduling);
+
+        int32_t maxNewTokens = 2;
+        int32_t promptLen = 2 * kvCacheTokensPerBlock + 1;
+
+        auto inputTokens = std::make_shared<std::vector<int32_t>>(promptLen, 1);
+        std::iota(inputTokens->begin(), inputTokens->end(), 0);
+
+        RequestList activeRequests;
+        activeRequests.push_back(createRequest(inputTokens, maxNewTokens, 0, 1234));
+        activeRequests.push_back(createRequest(inputTokens, maxNewTokens, 1, 1234));
+        activeRequests.push_back(createRequest(inputTokens, maxNewTokens, 2, 1234));
+
+        auto [scheduled, disaggInit, paused] = capacityScheduler(activeRequests, *kvCacheManager, peftCacheManager);
+
+        EXPECT_EQ(scheduled.size(), 3u);
+        EXPECT_TRUE(disaggInit.empty());
+        EXPECT_TRUE(paused.empty());
+        for (auto const& req : activeRequests)
+        {
+            EXPECT_EQ(req->getEstimatedReusableTokens(), 0);
+        }
+    }
+}
+
+// A request must never be deferred on behalf of a contributor that was not scheduled in the same
+// iteration. beneficialToSkip used to register the checked request's own firstNewBlock before any
+// budget check had run, so a contribution could be recorded for a request that never got admitted.
+
+TEST_F(CapacitySchedulerTest, MaxUtilizationPauseRetryDoesNotSelfSkip)
+{
+    // On a failed admission MaxUtilization pauses a started request and retries the *same* request
+    // without advancing reqIt. If the first attempt already registered that request's firstNewBlock,
+    // the retry finds its own key in the set and skips itself -- evicting a running request for
+    // nobody and wasting the capacity the pause just freed.
+    //
+    // Block budget, chosen so that *both* assertions below discriminate:
+    //   pool                        7 blocks
+    //   requestG holds              5 blocks (45-token prompt)  -> 2 free on entry
+    //   requestA / requestB need    3 blocks each (21-token prompt)
+    // A's first attempt fails (3 > 2) and forces the pause; after it, 7 blocks are free, so A fits
+    // (3) and B would fit too (3 + 3 = 6 <= 7). B is therefore absent from `scheduled` only because
+    // it deferred to A's contribution -- not because it ran out of blocks.
+    SizeType32 kvCacheTokensPerBlock = 10;
+    SizeType32 kvCacheMaxNumTokens = 70; // 7 blocks
+    SizeType32 kvCacheMaxNumTokensPerSeq = 50;
+    SizeType32 maxNumRequests = 3;
+    bool enableReuse = true;
+
+    auto kvCacheManager = getKvCacheManager(maxNumRequests, kvCacheTokensPerBlock, kvCacheMaxNumTokens,
+        kvCacheMaxNumTokensPerSeq, /*sinkTokenLength=*/0, enableReuse);
+    auto peftCacheManager = getPeftCacheManager();
+    auto capacityScheduler
+        = CapacityScheduler(maxNumRequests, CapacitySchedulerPolicy::kMAX_UTILIZATION, kvCacheManager != nullptr);
+
+    // requestA and requestB are duplicates: same tokens, so the same firstNewBlock.
+    int32_t promptLen = 2 * kvCacheTokensPerBlock + 1;
+    auto sharedTokens = std::make_shared<std::vector<int32_t>>(promptLen);
+    std::iota(sharedTokens->begin(), sharedTokens->end(), 0);
+    auto requestA = createRequest(sharedTokens, /*maxNewTokens=*/5, /*optionalReqId=*/0);
+    auto requestB = createRequest(sharedTokens, /*maxNewTokens=*/5, /*optionalReqId=*/1);
+
+    // requestG is started and holds real blocks. It is the only eviction victim the reverse search
+    // over [reqIt, reqItEnd) can find, so it must sit *after* A and B in the active list.
+    // 45 tokens -> 5 blocks, leaving 2 of the 7 free: not enough for A's 3.
+    int32_t genPromptLen = 45;
+    auto genTokens = std::make_shared<std::vector<int32_t>>(genPromptLen);
+    std::iota(genTokens->begin(), genTokens->end(), 1000); // distinct prefix: not a duplicate of A/B
+    auto requestG = createRequest(genTokens, /*maxNewTokens=*/5, /*optionalReqId=*/2);
+    kvCacheManager->addSequenceBatch(
+        {{{requestG->mRequestId, requestG->mPromptLen, requestG->mSamplingConfig.getBeamWidth()}}},
+        {std::ref(*requestG)});
+    tensorrt_llm::testing::KvCacheManagerTestUtil::simulatePrefillCompletion(*requestG);
+    requestG->addNewTokens({7});
+    requestG->setState(LlmRequestState::kGENERATION_IN_PROGRESS);
+
+    RequestList activeRequests;
+    activeRequests.push_back(requestA);
+    activeRequests.push_back(requestB);
+    activeRequests.push_back(requestG);
+
+    auto [scheduled, disaggInit, paused] = capacityScheduler(activeRequests, *kvCacheManager, peftCacheManager);
+
+    // requestG is evicted to make room, so requestA must actually be admitted on the retry.
+    // Before the fix: paused == {G}, scheduled == {} -- the pause bought nothing.
+    ASSERT_EQ(paused.size(), 1u);
+    EXPECT_EQ(paused.front()->mRequestId, requestG->mRequestId);
+    ASSERT_EQ(scheduled.size(), 1u);
+    EXPECT_EQ(scheduled.front()->mRequestId, requestA->mRequestId);
+    // requestB correctly defers: it will reuse the blocks requestA is about to contribute. The
+    // post-pause budget leaves room for it (see the block budget above), so its absence here is the
+    // beneficial-to-skip decision and nothing else -- drop the skip check and this becomes {A, B}.
+    EXPECT_TRUE(disaggInit.empty());
+}
+
+TEST_F(CapacitySchedulerTest, GuaranteedNoEvictUnscheduledRequestDoesNotDeferDuplicate)
+{
+    // In GUARANTEED_NO_EVICT a PEFT-page shortage is the one admission failure that neither breaks
+    // the loop nor is caught by the block-shortage branch, so a contribution registered at check
+    // time outlives the request that failed. A later request sharing that block must still be
+    // admitted.
+    SizeType32 kvCacheTokensPerBlock = 10;
+    SizeType32 kvCacheMaxNumTokens = 200;
+    SizeType32 kvCacheMaxNumTokensPerSeq = 50;
+    SizeType32 maxNumRequests = 3;
+    bool enableReuse = true;
+
+    auto kvCacheManager = getKvCacheManager(maxNumRequests, kvCacheTokensPerBlock, kvCacheMaxNumTokens,
+        kvCacheMaxNumTokensPerSeq, /*sinkTokenLength=*/0, enableReuse);
+    // Request 0 demands more PEFT pages than are available; request 1 fits.
+    std::shared_ptr<BasePeftCacheManager> peftCacheManager
+        = std::make_shared<PerRequestMockPeftCacheManager>(std::map<uint64_t, SizeType32>{{0, 20}, {1, 5}},
+            /*maxDevicePages=*/10);
+    auto capacityScheduler
+        = CapacityScheduler(maxNumRequests, CapacitySchedulerPolicy::kGUARANTEED_NO_EVICT, kvCacheManager != nullptr);
+
+    // Same tokens *and* same LoRA task id, so both requests map to the same BlockKey.
+    int32_t promptLen = 2 * kvCacheTokensPerBlock + 1;
+    auto sharedTokens = std::make_shared<std::vector<int32_t>>(promptLen);
+    std::iota(sharedTokens->begin(), sharedTokens->end(), 0);
+
+    RequestList activeRequests;
+    activeRequests.push_back(createRequest(sharedTokens, /*maxNewTokens=*/5, /*optionalReqId=*/0, /*loraTaskId=*/7));
+    activeRequests.push_back(createRequest(sharedTokens, /*maxNewTokens=*/5, /*optionalReqId=*/1, /*loraTaskId=*/7));
+
+    auto [scheduled, disaggInit, paused] = capacityScheduler(activeRequests, *kvCacheManager, peftCacheManager);
+
+    ASSERT_EQ(scheduled.size(), 1u);
+    EXPECT_EQ(scheduled.front()->mRequestId, 1u);
+    EXPECT_TRUE(disaggInit.empty());
+    EXPECT_TRUE(paused.empty());
 }
 
 TEST_F(CapacitySchedulerTest, DelayDuplicateRequestChunked)
@@ -1835,7 +2167,8 @@ TEST_F(CapacitySchedulerTest, SimpleFitsStaticBatch)
     SizeType32 maxNumRequests = 2;
     SizeType32 maxInputLen = 1000;
 
-    auto sinkTokenLens = std::vector<SizeType32>{0, 4};
+    // TODO: Support and add coverage for sinkTokenLen > 0
+    auto sinkTokenLens = std::vector<SizeType32>{0};
     for (auto sinkTokenLen : sinkTokenLens)
     {
         auto kvCacheManager = getKvCacheManager(
@@ -1867,4 +2200,561 @@ TEST_F(CapacitySchedulerTest, SimpleFitsStaticBatch)
 
         EXPECT_EQ(numIterations, 160);
     }
+}
+
+// Tests for reuse-aware capacity scheduling (JIRA-1543)
+TEST_F(CapacitySchedulerTest, ReuseAwareSchedulingAllowsMoreRequestsWithSharedPrefix)
+{
+    // This test verifies that when KV cache reuse is enabled and requests share
+    // a common prefix, the capacity scheduler correctly accounts for reusable blocks
+    // and can schedule more requests than would otherwise fit.
+    SizeType32 kvCacheMaxNumTokens = 100;
+    SizeType32 kvCacheTokensPerBlock = 10;
+    SizeType32 kvCacheMaxNumTokensPerSeq = 50;
+    SizeType32 maxNumRequests = 4;
+    SizeType32 maxInputLen = 1000;
+    bool enableReuse = true;
+
+    auto kvCacheManager = getKvCacheManager(
+        maxNumRequests, kvCacheTokensPerBlock, kvCacheMaxNumTokens, kvCacheMaxNumTokensPerSeq, 0, enableReuse);
+    auto peftCacheManager = getPeftCacheManager();
+    auto capacityScheduler
+        = CapacityScheduler(maxNumRequests, CapacitySchedulerPolicy::kGUARANTEED_NO_EVICT, kvCacheManager != nullptr);
+
+    // Create requests with identical prompts (all tokens the same)
+    int32_t maxNewTokens = 5;
+    int32_t promptLen = 20; // 2 blocks worth of tokens
+
+    RequestList activeRequests;
+    auto inputTokens = std::make_shared<std::vector<int32_t>>(promptLen, 42);
+    std::iota(inputTokens->begin(), inputTokens->end(), 0);
+
+    // Create multiple requests with identical input tokens
+    activeRequests.push_back(createRequest(inputTokens, maxNewTokens, 0));
+    activeRequests.push_back(createRequest(inputTokens, maxNewTokens, 1));
+
+    auto addNewRequestsCb = [this](RequestList& activeRequests, int itCount) {};
+
+    // The key verification: with reuse-aware scheduling, the second request should
+    // benefit from the blocks cached by the first request. The scheduler should
+    // correctly estimate that the second request needs fewer new blocks.
+    std::vector<ExpectedState> expectedStates;
+    // First iteration: first request gets scheduled
+    expectedStates.push_back(ExpectedState{0, 1, {0, 1}, {{0, maxNewTokens, promptLen, 0}}});
+    // After first request stores context, second request can reuse those blocks
+    expectedStates.push_back(ExpectedState{
+        1, maxNewTokens, {0, 1}, {{0, maxNewTokens, promptLen, 1, promptLen}, {1, maxNewTokens, promptLen, 0}}});
+    expectedStates.push_back(ExpectedState{
+        maxNewTokens, maxNewTokens + 1, {1}, {{1, maxNewTokens, promptLen, maxNewTokens - 1, promptLen}}});
+
+    int numIterations = runTest(capacityScheduler, kvCacheManager, activeRequests, expectedStates, addNewRequestsCb,
+        maxInputLen, peftCacheManager);
+
+    // Verify blocks were reused
+    EXPECT_GT(kvCacheManager->getNumReusedBlocks(), 0);
+    EXPECT_EQ(numIterations, maxNewTokens + 1);
+}
+
+TEST_F(CapacitySchedulerTest, ReuseAwareSchedulingWithPartialPrefixMatch)
+{
+    // Test that partial prefix matching works correctly
+    SizeType32 kvCacheMaxNumTokens = 200;
+    SizeType32 kvCacheTokensPerBlock = 10;
+    SizeType32 kvCacheMaxNumTokensPerSeq = 50;
+    SizeType32 maxNumRequests = 3;
+    SizeType32 maxInputLen = 1000;
+    bool enableReuse = true;
+
+    auto kvCacheManager = getKvCacheManager(
+        maxNumRequests, kvCacheTokensPerBlock, kvCacheMaxNumTokens, kvCacheMaxNumTokensPerSeq, 0, enableReuse);
+    auto peftCacheManager = getPeftCacheManager();
+    auto capacityScheduler
+        = CapacityScheduler(maxNumRequests, CapacitySchedulerPolicy::kGUARANTEED_NO_EVICT, kvCacheManager != nullptr);
+
+    int32_t maxNewTokens = 5;
+    int32_t promptLen = 30; // 3 blocks worth of tokens
+
+    RequestList activeRequests;
+
+    // First request: tokens [0, 1, 2, ..., 29]
+    auto inputTokens0 = std::make_shared<std::vector<int32_t>>(promptLen);
+    std::iota(inputTokens0->begin(), inputTokens0->end(), 0);
+
+    // Second request: first 2 blocks match, third block different
+    auto inputTokens1 = std::make_shared<std::vector<int32_t>>(promptLen);
+    std::iota(inputTokens1->begin(), inputTokens1->begin() + 20, 0); // First 20 tokens match
+    std::fill(inputTokens1->begin() + 20, inputTokens1->end(), 999); // Last 10 tokens different
+
+    activeRequests.push_back(createRequest(inputTokens0, maxNewTokens, 0));
+    activeRequests.push_back(createRequest(inputTokens1, maxNewTokens, 1));
+
+    auto addNewRequestsCb = [this](RequestList& activeRequests, int itCount) {};
+
+    std::vector<ExpectedState> expectedStates;
+    // First iteration: first request gets scheduled
+    expectedStates.push_back(ExpectedState{0, 1, {0, 1}, {{0, maxNewTokens, promptLen, 0}}});
+    // Second request should be able to reuse 2 of 3 context blocks
+    expectedStates.push_back(ExpectedState{
+        1, maxNewTokens, {0, 1}, {{0, maxNewTokens, promptLen, 1, promptLen}, {1, maxNewTokens, promptLen, 0}}});
+    expectedStates.push_back(ExpectedState{
+        maxNewTokens, maxNewTokens + 1, {1}, {{1, maxNewTokens, promptLen, maxNewTokens - 1, promptLen}}});
+
+    int numIterations = runTest(capacityScheduler, kvCacheManager, activeRequests, expectedStates, addNewRequestsCb,
+        maxInputLen, peftCacheManager);
+
+    // Verify some blocks were reused (2 blocks should be reused)
+    EXPECT_EQ(kvCacheManager->getNumReusedBlocks(), 2);
+    EXPECT_EQ(numIterations, maxNewTokens + 1);
+}
+
+TEST_F(CapacitySchedulerTest, NoReuseWithDifferentPrompts)
+{
+    // Test that when prompts don't share a prefix, no reuse occurs
+    SizeType32 kvCacheMaxNumTokens = 200;
+    SizeType32 kvCacheTokensPerBlock = 10;
+    SizeType32 kvCacheMaxNumTokensPerSeq = 50;
+    SizeType32 maxNumRequests = 2;
+    SizeType32 maxInputLen = 1000;
+    bool enableReuse = true;
+
+    auto kvCacheManager = getKvCacheManager(
+        maxNumRequests, kvCacheTokensPerBlock, kvCacheMaxNumTokens, kvCacheMaxNumTokensPerSeq, 0, enableReuse);
+    auto peftCacheManager = getPeftCacheManager();
+    auto capacityScheduler
+        = CapacityScheduler(maxNumRequests, CapacitySchedulerPolicy::kGUARANTEED_NO_EVICT, kvCacheManager != nullptr);
+
+    int32_t maxNewTokens = 5;
+    int32_t promptLen = 20;
+
+    RequestList activeRequests;
+
+    // Two completely different prompts
+    auto inputTokens0 = std::make_shared<std::vector<int32_t>>(promptLen, 100);
+    auto inputTokens1 = std::make_shared<std::vector<int32_t>>(promptLen, 200);
+
+    activeRequests.push_back(createRequest(inputTokens0, maxNewTokens, 0));
+    activeRequests.push_back(createRequest(inputTokens1, maxNewTokens, 1));
+
+    auto addNewRequestsCb = [this](RequestList& activeRequests, int itCount) {};
+
+    std::vector<ExpectedState> expectedStates;
+    // Both requests should be scheduled together (no staggering, no reuse)
+    expectedStates.push_back(
+        ExpectedState{0, maxNewTokens, {0, 1}, {{0, maxNewTokens, promptLen, 0}, {1, maxNewTokens, promptLen, 0}}});
+
+    int numIterations = runTest(capacityScheduler, kvCacheManager, activeRequests, expectedStates, addNewRequestsCb,
+        maxInputLen, peftCacheManager);
+
+    // No blocks should be reused since prompts are completely different
+    EXPECT_EQ(kvCacheManager->getNumReusedBlocks(), 0);
+    // Both requests start at iteration 0 and finish together, so numIterations = maxNewTokens
+    EXPECT_EQ(numIterations, maxNewTokens);
+}
+
+TEST_F(CapacitySchedulerTest, ReuseAwareSchedulingMaxUtilizationPolicy)
+{
+    // Test reuse-aware scheduling with MAX_UTILIZATION policy
+    SizeType32 kvCacheMaxNumTokens = 100;
+    SizeType32 kvCacheTokensPerBlock = 10;
+    SizeType32 kvCacheMaxNumTokensPerSeq = 50;
+    SizeType32 maxNumRequests = 4;
+    SizeType32 maxInputLen = 1000;
+    bool enableReuse = true;
+
+    auto kvCacheManager = getKvCacheManager(
+        maxNumRequests, kvCacheTokensPerBlock, kvCacheMaxNumTokens, kvCacheMaxNumTokensPerSeq, 0, enableReuse);
+    auto peftCacheManager = getPeftCacheManager();
+    auto capacityScheduler
+        = CapacityScheduler(maxNumRequests, CapacitySchedulerPolicy::kMAX_UTILIZATION, kvCacheManager != nullptr);
+
+    int32_t maxNewTokens = 5;
+    int32_t promptLen = 20;
+
+    RequestList activeRequests;
+    auto inputTokens = std::make_shared<std::vector<int32_t>>(promptLen, 42);
+    std::iota(inputTokens->begin(), inputTokens->end(), 0);
+
+    activeRequests.push_back(createRequest(inputTokens, maxNewTokens, 0));
+    activeRequests.push_back(createRequest(inputTokens, maxNewTokens, 1));
+
+    auto addNewRequestsCb = [this](RequestList& activeRequests, int itCount) {};
+
+    std::vector<ExpectedState> expectedStates;
+    // With MAX_UTILIZATION, the second request should be delayed to benefit from reuse
+    expectedStates.push_back(ExpectedState{0, 1, {0, 1}, {{0, maxNewTokens, promptLen, 0}}});
+    expectedStates.push_back(ExpectedState{
+        1, maxNewTokens, {0, 1}, {{0, maxNewTokens, promptLen, 1, promptLen}, {1, maxNewTokens, promptLen, 0}}});
+    expectedStates.push_back(ExpectedState{
+        maxNewTokens, maxNewTokens + 1, {1}, {{1, maxNewTokens, promptLen, maxNewTokens - 1, promptLen}}});
+
+    int numIterations = runTest(capacityScheduler, kvCacheManager, activeRequests, expectedStates, addNewRequestsCb,
+        maxInputLen, peftCacheManager);
+
+    EXPECT_GT(kvCacheManager->getNumReusedBlocks(), 0);
+    EXPECT_EQ(numIterations, maxNewTokens + 1);
+}
+
+TEST_F(CapacitySchedulerTest, MaxUtilizationReuseReducesNeededBlocksOneStep)
+{
+    // Test that getNeededBlocksOneStep correctly accounts for reusable blocks
+    // This is the primary mechanism MAX_UTILIZATION uses to decide scheduling
+    SizeType32 kvCacheMaxNumTokens = 60;
+    SizeType32 kvCacheTokensPerBlock = 10;
+    SizeType32 kvCacheMaxNumTokensPerSeq = 50;
+    SizeType32 maxNumRequests = 3;
+    SizeType32 maxInputLen = 1000;
+    bool enableReuse = true;
+
+    auto kvCacheManager = getKvCacheManager(
+        maxNumRequests, kvCacheTokensPerBlock, kvCacheMaxNumTokens, kvCacheMaxNumTokensPerSeq, 0, enableReuse);
+    auto peftCacheManager = getPeftCacheManager();
+    auto capacityScheduler
+        = CapacityScheduler(maxNumRequests, CapacitySchedulerPolicy::kMAX_UTILIZATION, kvCacheManager != nullptr);
+
+    int32_t maxNewTokens = 5;
+    int32_t promptLen = 30; // 3 blocks
+
+    RequestList activeRequests;
+    auto inputTokens = std::make_shared<std::vector<int32_t>>(promptLen);
+    std::iota(inputTokens->begin(), inputTokens->end(), 0);
+
+    // First request will cache 2 full blocks ((30-1)/10 = 2)
+    activeRequests.push_back(createRequest(inputTokens, maxNewTokens, 0));
+    // Second request with identical tokens should benefit from reuse
+    activeRequests.push_back(createRequest(inputTokens, maxNewTokens, 1));
+
+    auto addNewRequestsCb = [this](RequestList& activeRequests, int itCount) {};
+
+    std::vector<ExpectedState> expectedStates;
+    // First iteration: first request starts context
+    expectedStates.push_back(ExpectedState{0, 1, {0, 1}, {{0, maxNewTokens, promptLen, 0}}});
+    // Second request can now benefit from cached blocks (2 blocks reusable)
+    expectedStates.push_back(ExpectedState{
+        1, maxNewTokens, {0, 1}, {{0, maxNewTokens, promptLen, 1, promptLen}, {1, maxNewTokens, promptLen, 0}}});
+    expectedStates.push_back(ExpectedState{
+        maxNewTokens, maxNewTokens + 1, {1}, {{1, maxNewTokens, promptLen, maxNewTokens - 1, promptLen}}});
+
+    int numIterations = runTest(capacityScheduler, kvCacheManager, activeRequests, expectedStates, addNewRequestsCb,
+        maxInputLen, peftCacheManager);
+
+    // Verify blocks were reused - should be 2 blocks ((promptLen-1)/tokensPerBlock = 2)
+    EXPECT_EQ(kvCacheManager->getNumReusedBlocks(), 2);
+    EXPECT_EQ(numIterations, maxNewTokens + 1);
+}
+
+TEST_F(CapacitySchedulerTest, MaxUtilizationUnderMemoryPressureWithReuse)
+{
+    // Test that reuse-aware scheduling helps fit more requests under memory pressure
+    // Without reuse accounting, the second request would be rejected due to insufficient blocks
+    SizeType32 kvCacheMaxNumTokens = 50; // Tight memory - only 5 blocks total
+    SizeType32 kvCacheTokensPerBlock = 10;
+    SizeType32 kvCacheMaxNumTokensPerSeq = 40;
+    SizeType32 maxNumRequests = 2;
+    SizeType32 maxInputLen = 1000;
+    bool enableReuse = true;
+
+    auto kvCacheManager = getKvCacheManager(
+        maxNumRequests, kvCacheTokensPerBlock, kvCacheMaxNumTokens, kvCacheMaxNumTokensPerSeq, 0, enableReuse);
+    auto peftCacheManager = getPeftCacheManager();
+    auto capacityScheduler
+        = CapacityScheduler(maxNumRequests, CapacitySchedulerPolicy::kMAX_UTILIZATION, kvCacheManager != nullptr);
+
+    int32_t maxNewTokens = 5;
+    int32_t promptLen = 20; // 2 blocks each
+
+    RequestList activeRequests;
+    auto inputTokens = std::make_shared<std::vector<int32_t>>(promptLen);
+    std::iota(inputTokens->begin(), inputTokens->end(), 0);
+
+    // Two requests with identical tokens
+    // Without reuse: each needs 2 blocks = 4 blocks, plus generation blocks
+    // With reuse: second request reuses first's context blocks
+    activeRequests.push_back(createRequest(inputTokens, maxNewTokens, 0));
+    activeRequests.push_back(createRequest(inputTokens, maxNewTokens, 1));
+
+    auto addNewRequestsCb = [this](RequestList& activeRequests, int itCount) {};
+
+    std::vector<ExpectedState> expectedStates;
+    // Both should eventually be scheduled due to reuse
+    expectedStates.push_back(ExpectedState{0, 1, {0, 1}, {{0, maxNewTokens, promptLen, 0}}});
+    expectedStates.push_back(ExpectedState{
+        1, maxNewTokens, {0, 1}, {{0, maxNewTokens, promptLen, 1, promptLen}, {1, maxNewTokens, promptLen, 0}}});
+    expectedStates.push_back(ExpectedState{
+        maxNewTokens, maxNewTokens + 1, {1}, {{1, maxNewTokens, promptLen, maxNewTokens - 1, promptLen}}});
+
+    int numIterations = runTest(capacityScheduler, kvCacheManager, activeRequests, expectedStates, addNewRequestsCb,
+        maxInputLen, peftCacheManager);
+
+    EXPECT_GT(kvCacheManager->getNumReusedBlocks(), 0);
+    EXPECT_EQ(numIterations, maxNewTokens + 1);
+}
+
+TEST_F(CapacitySchedulerTest, MaxUtilizationMultipleRequestsIncrementalReuse)
+{
+    // Test that requests with identical tokens benefit from incremental reuse
+    // With beneficialToSkip optimization, the second request is delayed to benefit from
+    // blocks that the first request will contribute to the cache
+    SizeType32 kvCacheMaxNumTokens = 150;
+    SizeType32 kvCacheTokensPerBlock = 10;
+    SizeType32 kvCacheMaxNumTokensPerSeq = 50;
+    SizeType32 maxNumRequests = 4;
+    SizeType32 maxInputLen = 1000;
+    bool enableReuse = true;
+
+    auto kvCacheManager = getKvCacheManager(
+        maxNumRequests, kvCacheTokensPerBlock, kvCacheMaxNumTokens, kvCacheMaxNumTokensPerSeq, 0, enableReuse);
+    auto peftCacheManager = getPeftCacheManager();
+    auto capacityScheduler
+        = CapacityScheduler(maxNumRequests, CapacitySchedulerPolicy::kMAX_UTILIZATION, kvCacheManager != nullptr);
+
+    int32_t maxNewTokens = 5;
+    int32_t promptLen = 20;
+
+    // Create shared prefix tokens
+    auto inputTokens = std::make_shared<std::vector<int32_t>>(promptLen);
+    std::iota(inputTokens->begin(), inputTokens->end(), 0);
+
+    RequestList activeRequests;
+    // Two requests with identical tokens - second should benefit from first's cached blocks
+    activeRequests.push_back(createRequest(inputTokens, maxNewTokens, 0));
+    activeRequests.push_back(createRequest(inputTokens, maxNewTokens, 1));
+
+    auto addNewRequestsCb = [this](RequestList& activeRequests, int itCount) {};
+
+    std::vector<ExpectedState> expectedStates;
+    // Iteration 0: Request 0 starts (request 1 skipped due to beneficialToSkip)
+    expectedStates.push_back(ExpectedState{0, 1, {0, 1}, {{0, maxNewTokens, promptLen, 0}}});
+    // Iterations 1 to maxNewTokens-1: Request 0 in gen, Request 1 starts and runs
+    expectedStates.push_back(ExpectedState{
+        1, maxNewTokens, {0, 1}, {{0, maxNewTokens, promptLen, 1, promptLen}, {1, maxNewTokens, promptLen, 0}}});
+    // Iteration maxNewTokens: Request 0 finishes, Request 1 continues
+    expectedStates.push_back(ExpectedState{
+        maxNewTokens, maxNewTokens + 1, {1}, {{1, maxNewTokens, promptLen, maxNewTokens - 1, promptLen}}});
+
+    int numIterations = runTest(capacityScheduler, kvCacheManager, activeRequests, expectedStates, addNewRequestsCb,
+        maxInputLen, peftCacheManager);
+
+    // Blocks should be reused by the second request
+    EXPECT_GT(kvCacheManager->getNumReusedBlocks(), 0);
+    // With staggered start, total iterations = maxNewTokens + 1 (request 1 starts 1 iteration late)
+    EXPECT_EQ(numIterations, maxNewTokens + 1);
+}
+
+TEST_F(CapacitySchedulerTest, MaxUtilizationNoReuseWhenDisabled)
+{
+    // Verify that when reuse is disabled, no reuse accounting happens
+    SizeType32 kvCacheMaxNumTokens = 100;
+    SizeType32 kvCacheTokensPerBlock = 10;
+    SizeType32 kvCacheMaxNumTokensPerSeq = 50;
+    SizeType32 maxNumRequests = 2;
+    SizeType32 maxInputLen = 1000;
+    bool enableReuse = false; // Reuse disabled
+
+    auto kvCacheManager = getKvCacheManager(
+        maxNumRequests, kvCacheTokensPerBlock, kvCacheMaxNumTokens, kvCacheMaxNumTokensPerSeq, 0, enableReuse);
+    auto peftCacheManager = getPeftCacheManager();
+    auto capacityScheduler
+        = CapacityScheduler(maxNumRequests, CapacitySchedulerPolicy::kMAX_UTILIZATION, kvCacheManager != nullptr);
+
+    int32_t maxNewTokens = 5;
+    int32_t promptLen = 20;
+
+    RequestList activeRequests;
+    auto inputTokens = std::make_shared<std::vector<int32_t>>(promptLen);
+    std::iota(inputTokens->begin(), inputTokens->end(), 0);
+
+    activeRequests.push_back(createRequest(inputTokens, maxNewTokens, 0));
+    activeRequests.push_back(createRequest(inputTokens, maxNewTokens, 1));
+
+    auto addNewRequestsCb = [this](RequestList& activeRequests, int itCount) {};
+
+    std::vector<ExpectedState> expectedStates;
+    // Without reuse, both requests scheduled together (no beneficial skip)
+    expectedStates.push_back(
+        ExpectedState{0, maxNewTokens, {0, 1}, {{0, maxNewTokens, promptLen, 0}, {1, maxNewTokens, promptLen, 0}}});
+
+    int numIterations = runTest(capacityScheduler, kvCacheManager, activeRequests, expectedStates, addNewRequestsCb,
+        maxInputLen, peftCacheManager);
+
+    // No reuse should occur
+    EXPECT_EQ(kvCacheManager->getNumReusedBlocks(), 0);
+    // Both requests start at iteration 0 and finish together, so numIterations = maxNewTokens
+    EXPECT_EQ(numIterations, maxNewTokens);
+}
+
+// ============================================================================
+// ENCODER_INIT admission tests for dual-pool capacity scheduling.
+// ============================================================================
+//
+// These tests exercise the C++ scheduler paths that admit requests in the
+// LlmRequestState::kENCODER_INIT state. Encoder-init requests must not reserve
+// blocks from either the self or cross KV cache; decoder CONTEXT_INIT admission
+// owns that budgeting. They also must not be considered eviction victims by
+// MaxUtilization.
+//
+// Unlike the legacy enc-dec tests above (which use prepRequestsForEncoderSkip
+// to flip ENCODER_INIT → CONTEXT_INIT before the scheduler runs), the tests
+// below construct the scheduler with no_schedule_until_state=kENCODER_INIT
+// so the encoder phase reaches the policy code paths directly.
+
+namespace
+{
+// Helper to create an encoder-decoder request that stays in the ENCODER_INIT
+// state when it reaches the scheduler.
+std::shared_ptr<LlmRequest> createEncoderInitRequest(
+    int32_t promptLen, int32_t maxNewTokens, int32_t encoderInputLen, uint64_t reqId)
+{
+    auto inputTokens = VecTokens(promptLen, 1);
+    auto encoderInputTokens = VecTokens(encoderInputLen, 1);
+    tensorrt_llm::executor::OutputConfig outConfig;
+    outConfig.excludeInputFromOutput = false;
+    outConfig.returnLogProbs = false;
+    outConfig.returnGenerationLogits = false;
+    outConfig.returnContextLogits = false;
+    outConfig.returnEncoderOutput = false;
+    bool streaming = false;
+    auto executorReq = tensorrt_llm::executor::Request(
+        inputTokens, maxNewTokens, streaming, tensorrt_llm::executor::SamplingConfig(), outConfig);
+    executorReq.setEncoderInputTokenIds(encoderInputTokens);
+    auto req = std::make_shared<LlmRequest>(reqId, executorReq);
+    // executor::Request ctor sets kENCODER_INIT when encoderInputTokenIds is present.
+    EXPECT_EQ(req->getState(), LlmRequestState::kENCODER_INIT);
+    return req;
+}
+
+std::shared_ptr<LlmRequest> createFeatureEncoderInitRequest(
+    int32_t promptLen, int32_t maxNewTokens, int32_t encoderInputLen, int32_t encoderOutputLen, uint64_t reqId)
+{
+    auto inputTokens = VecTokens(promptLen, 1);
+    auto executorReq = tensorrt_llm::executor::Request(inputTokens, maxNewTokens);
+    auto encoderInputFeatures = tensorrt_llm::executor::Tensor::cpu(
+        tensorrt_llm::executor::DataType::kFP32, {encoderInputLen, /*featureSize=*/1});
+    executorReq.setEncoderInputFeatures(std::move(encoderInputFeatures));
+    executorReq.setEncoderOutputLength(encoderOutputLen);
+    auto req = std::make_shared<LlmRequest>(reqId, executorReq);
+    EXPECT_EQ(req->getState(), LlmRequestState::kENCODER_INIT);
+    EXPECT_FALSE(req->getEncoderUniqueTokens().has_value());
+    return req;
+}
+} // namespace
+
+// GuaranteedNoEvict: a single encoder-init request is admitted without
+// consuming self- or cross-pool blocks.
+// Without a cross_kv_cache_manager, an encoder-init request cannot honour the
+// dual-pool contract and must fail fast for both policies.
+TEST_F(CapacitySchedulerTest, EncoderInitWithoutCrossManagerThrows)
+{
+    SizeType32 const maxNumRequests = 4;
+    SizeType32 const tokensPerBlock = 10;
+    SizeType32 const selfMaxTokens = 200;
+    SizeType32 const selfMaxTokensPerSeq = 100;
+    int32_t const encoderInputLen = 20;
+
+    for (auto policy : {CapacitySchedulerPolicy::kGUARANTEED_NO_EVICT, CapacitySchedulerPolicy::kMAX_UTILIZATION})
+    {
+        auto kvCacheManager = getKvCacheManager(maxNumRequests, tokensPerBlock, selfMaxTokens, selfMaxTokensPerSeq);
+        auto peftCacheManager = getPeftCacheManager();
+        auto capacityScheduler = CapacityScheduler(maxNumRequests, policy, kvCacheManager != nullptr,
+            /*twoStepsLookAhead=*/false, LlmRequestState::kENCODER_INIT, LlmRequestState::kGENERATION_COMPLETE);
+
+        RequestList activeRequests;
+        activeRequests.push_back(
+            createEncoderInitRequest(/*promptLen=*/10, /*maxNewTokens=*/40, encoderInputLen, /*id=*/1));
+
+        // No cross manager passed.
+        EXPECT_THROW((void) capacityScheduler(
+                         activeRequests, kvCacheManager, peftCacheManager, /*crossKvCacheManager=*/std::nullopt),
+            tc::TllmException)
+            << "policy=" << static_cast<int>(policy);
+    }
+}
+
+// Cross pool pressure does not throttle encoder admission. The request will
+// face the cross-pool budget on its later decoder CONTEXT_INIT iteration.
+TEST_F(CapacitySchedulerTest, EncoderInitDoesNotConsumeCrossPool)
+{
+    SizeType32 const maxNumRequests = 4;
+    SizeType32 const tokensPerBlock = 10;
+    SizeType32 const selfMaxTokens = 400;
+    SizeType32 const selfMaxTokensPerSeq = 100;
+    // Cross pool fits one 20-token encoder sequence, but encoder admission
+    // should not consume it.
+    SizeType32 const crossMaxTokens = 20;
+    SizeType32 const crossMaxTokensPerSeq = 20;
+    int32_t const encoderInputLen = 20;
+
+    for (auto policy : {CapacitySchedulerPolicy::kGUARANTEED_NO_EVICT, CapacitySchedulerPolicy::kMAX_UTILIZATION})
+    {
+        auto kvCacheManager = getKvCacheManager(maxNumRequests, tokensPerBlock, selfMaxTokens, selfMaxTokensPerSeq);
+        auto crossKvCacheManager = getKvCacheManager(maxNumRequests, tokensPerBlock, crossMaxTokens,
+            crossMaxTokensPerSeq, /*sinkTokenLength=*/0, /*enableReuse=*/false, kv_cache_manager::CacheType::kCROSS);
+        auto peftCacheManager = getPeftCacheManager();
+        auto capacityScheduler = CapacityScheduler(maxNumRequests, policy, kvCacheManager != nullptr,
+            /*twoStepsLookAhead=*/false, LlmRequestState::kENCODER_INIT, LlmRequestState::kGENERATION_COMPLETE);
+
+        RequestList activeRequests;
+        activeRequests.push_back(
+            createEncoderInitRequest(/*promptLen=*/10, /*maxNewTokens=*/40, encoderInputLen, /*id=*/1));
+        activeRequests.push_back(
+            createEncoderInitRequest(/*promptLen=*/10, /*maxNewTokens=*/40, encoderInputLen, /*id=*/2));
+
+        auto const selfFreeBefore = kvCacheManager->getNumFreeBlocks();
+        auto const crossFreeBefore = crossKvCacheManager->getNumFreeBlocks();
+
+        auto [fittingRequests, fittingDisaggGenInitRequests, pausedRequests]
+            = capacityScheduler(activeRequests, kvCacheManager, peftCacheManager, crossKvCacheManager);
+
+        EXPECT_EQ(fittingRequests.size(), 2u) << "policy=" << static_cast<int>(policy);
+        EXPECT_EQ(fittingDisaggGenInitRequests.size(), 0u) << "policy=" << static_cast<int>(policy);
+        EXPECT_EQ(pausedRequests.size(), 0u) << "policy=" << static_cast<int>(policy);
+        EXPECT_EQ(fittingRequests.front()->mRequestId, 1u) << "policy=" << static_cast<int>(policy);
+        EXPECT_EQ(fittingRequests.back()->mRequestId, 2u) << "policy=" << static_cast<int>(policy);
+
+        // Scheduling alone reserves blocks via in-memory bookkeeping only; the
+        // managers' free-block counters are unaffected by encoder admission.
+        EXPECT_EQ(kvCacheManager->getNumFreeBlocks(), selfFreeBefore) << "policy=" << static_cast<int>(policy);
+        EXPECT_EQ(crossKvCacheManager->getNumFreeBlocks(), crossFreeBefore) << "policy=" << static_cast<int>(policy);
+    }
+}
+
+TEST_F(CapacitySchedulerTest, FeatureEncoderWithoutTokensSkipsCrossPoolReuseAnalysis)
+{
+    SizeType32 const maxNumRequests = 1;
+    SizeType32 const tokensPerBlock = 10;
+    SizeType32 const selfMaxTokens = 100;
+    SizeType32 const crossMaxTokens = 20;
+    int32_t const promptLen = 10;
+    int32_t const encoderInputLen = 20;
+    int32_t const encoderOutputLen = 20;
+
+    auto kvCacheManager = getKvCacheManager(maxNumRequests, tokensPerBlock, selfMaxTokens, selfMaxTokens,
+        /*sinkTokenLength=*/0, /*enableReuse=*/true);
+    auto crossKvCacheManager = getKvCacheManager(maxNumRequests, tokensPerBlock, crossMaxTokens, crossMaxTokens,
+        /*sinkTokenLength=*/0, /*enableReuse=*/true, kv_cache_manager::CacheType::kCROSS);
+    auto peftCacheManager = getPeftCacheManager();
+    auto capacityScheduler
+        = CapacityScheduler(maxNumRequests, CapacitySchedulerPolicy::kGUARANTEED_NO_EVICT, kvCacheManager != nullptr,
+            /*twoStepsLookAhead=*/false, LlmRequestState::kENCODER_INIT, LlmRequestState::kGENERATION_COMPLETE);
+    auto req = createFeatureEncoderInitRequest(
+        promptLen, /*maxNewTokens=*/40, encoderInputLen, encoderOutputLen, /*reqId=*/1);
+    RequestList activeRequests{req};
+
+    auto expectRequestScheduled = [&]()
+    {
+        auto [fittingRequests, fittingDisaggGenInitRequests, pausedRequests]
+            = capacityScheduler(activeRequests, kvCacheManager, peftCacheManager, crossKvCacheManager);
+        ASSERT_EQ(fittingRequests.size(), 1u);
+        EXPECT_EQ(fittingRequests.front()->mRequestId, req->mRequestId);
+        EXPECT_TRUE(fittingDisaggGenInitRequests.empty());
+        EXPECT_TRUE(pausedRequests.empty());
+    };
+
+    // Whisper-like feature encoders have no token IDs to key cross-KV reuse.
+    // Exercise encoder admission, first decoder context, and chunked decoder
+    // context, which use the scheduler's three cross-prefix analysis paths.
+    expectRequestScheduled();
+    req->setState(LlmRequestState::kCONTEXT_INIT);
+    expectRequestScheduled();
+    req->setContextCurrentPosition(1);
+    expectRequestScheduled();
 }

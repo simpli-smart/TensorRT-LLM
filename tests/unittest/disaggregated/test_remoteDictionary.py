@@ -1,12 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import os
 import signal
+import socket
 import subprocess
 import time
 import unittest
 
-import etcd3
+import pytest
 
-from tensorrt_llm.serve.metadata_server import EtcdDictionary
+from tensorrt_llm.serve.metadata_server import EtcdDictionary, etcd3
+
+pytestmark = pytest.mark.cpu_only
+
+
+def wait_for_port(host, port, timeout=15):
+    start = time.time()
+    while time.time() - start < timeout:
+        try:
+            with socket.create_connection((host, port), timeout=1):
+                return True
+        except OSError:
+            time.sleep(0.5)
+    raise RuntimeError(f"Timeout waiting for {host}:{port}")
 
 
 def start_etcd_server():
@@ -21,7 +38,6 @@ def start_etcd_server():
         preexec_fn=os.setsid)  # This makes it run in a new process group
 
     # Wait a bit for etcd to start
-    time.sleep(5)
 
     return process
 
@@ -35,15 +51,14 @@ def stop_etcd_server(process):
 class TestEtcdDictionary(unittest.TestCase):
 
     def setUp(self):
-        # Set the protocol buffers implementation to python
-        os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
-
         # Start etcd server
         self.etcd_process = start_etcd_server()
 
         # Setup etcd connection parameters
         self.host = "localhost"
         self.port = 2379
+
+        wait_for_port(self.host, self.port)
 
         # Create a clean etcd client for test setup/teardown
         self.cleanup_client = etcd3.client(host=self.host, port=self.port)
@@ -60,9 +75,6 @@ class TestEtcdDictionary(unittest.TestCase):
 
         # Stop etcd server
         stop_etcd_server(self.etcd_process)
-
-        # Unset the protocol buffers implementation
-        del os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"]
 
     def _cleanup_test_keys(self):
         # Helper method to remove test keys

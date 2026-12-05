@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,10 +19,10 @@
 
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/quantization.h"
-#include "tensorrt_llm/kernels/decodingCommon.h"
 #include "tensorrt_llm/kernels/kvCacheUtils.h"
 #include "tensorrt_llm/runtime/bufferManager.h"
 
+#include "tensorrt_llm/common/tllmDataType.h"
 #include "tensorrt_llm/kernels/mlaKernels.h"
 #include <random>
 
@@ -79,60 +79,6 @@ void loadPagedKvKernelRef(T* compressed_kv_output, T* k_pe_output,
     }
 }
 
-// k {total_token, h, uncompressed_h=128}, v {total_token, h, uncompressed_h}, k_pe {total_token, h=1, rope_h}
-// output {b, 2, ceil(max_seq / kv_cache_tokens_per_block), h, kv_cache_tokens_per_block, (uncompressed_h + rope_h)}
-// copy k, v, k_pe to a continuous memory space (then it will be packed to kv_cache)
-template <typename T>
-void setPagedKvCacheForMLAKernelRef(T* output, T* const k_ptr, T* const v_ptr, T* const k_pe_ptr, int num_requests,
-    int64_t const* cu_seq_lens, int const max_input_seq_len, int num_heads, int uncompressed_head_size, int rope_size,
-    int kv_cache_tokens_per_block, int64_t kv_token_stride)
-{
-    int const kv_cache_size_per_block = num_heads * kv_cache_tokens_per_block * (uncompressed_head_size + rope_size);
-    int const kv_cache_block_num_per_seq
-        = (max_input_seq_len + kv_cache_tokens_per_block - 1) / kv_cache_tokens_per_block;
-    for (int b = 0; b < num_requests; b++)
-    {
-        int const global_token_offset = cu_seq_lens[b];
-        int const current_token_len = cu_seq_lens[b + 1] - cu_seq_lens[b];
-        for (int s = 0; s < current_token_len; s++)
-        {
-            int const global_token_idx = global_token_offset + s;
-            int const kv_cache_block_offset_for_k
-                = ((b * 2 * kv_cache_block_num_per_seq) + (s / kv_cache_tokens_per_block)) * kv_cache_size_per_block;
-            int const kv_cache_block_offset_for_v
-                = kv_cache_block_offset_for_k + (kv_cache_block_num_per_seq * kv_cache_size_per_block);
-            for (int h = 0; h < num_heads; h++)
-            {
-                // copy k, v
-                int const ld_kv_head_offset = (global_token_idx * kv_token_stride) + (h * uncompressed_head_size);
-                int const ld_k_pe_head_offset = (global_token_idx * rope_size);
-                for (int d = 0; d < uncompressed_head_size; d++)
-                {
-                    int const ld_kv_idx = ld_kv_head_offset + d;
-                    int const st_k_idx = kv_cache_block_offset_for_k
-                        + h * kv_cache_tokens_per_block * (uncompressed_head_size + rope_size)
-                        + (s % kv_cache_tokens_per_block) * (uncompressed_head_size + rope_size) + d;
-                    int const st_v_idx = kv_cache_block_offset_for_v
-                        + h * kv_cache_tokens_per_block * (uncompressed_head_size + rope_size)
-                        + (s % kv_cache_tokens_per_block) * (uncompressed_head_size + rope_size) + d;
-                    output[st_k_idx] = k_ptr[ld_kv_idx];
-                    output[st_v_idx] = v_ptr[ld_kv_idx];
-                }
-                // copy k_pe, head_num = 1
-                for (int d = 0; d < rope_size; d++)
-                {
-                    int const ld_k_pe_idx = ld_k_pe_head_offset + d;
-                    int const st_k_pe_idx = kv_cache_block_offset_for_k
-                        + h * kv_cache_tokens_per_block * (uncompressed_head_size + rope_size)
-                        + (s % kv_cache_tokens_per_block) * (uncompressed_head_size + rope_size) + d
-                        + uncompressed_head_size;
-                    output[st_k_pe_idx] = k_pe_ptr[ld_k_pe_idx];
-                }
-            }
-        }
-    }
-}
-
 inline bool almostEqual(float a, float b, float atol = 1e-2, float rtol = 1e-3)
 {
     if (isnan(a) || isnan(b))
@@ -168,10 +114,7 @@ protected:
         h_kv_scale_quant_orig{nullptr}, d_kv_scale_quant_orig{nullptr},
         // for kernel 1
         d_compressed_kv_output{nullptr}, h_compressed_kv_output{nullptr}, h_compressed_kv_output_ref{nullptr},
-        d_k_pe_output{nullptr}, h_k_pe_output{nullptr}, h_k_pe_output_ref{nullptr},
-        // for kernel 2
-        d_k_tensor{nullptr}, d_v_tensor{nullptr}, d_k_pe_tensor{nullptr}, h_k_tensor{nullptr}, h_v_tensor{nullptr},
-        h_k_pe_tensor{nullptr};
+        d_k_pe_output{nullptr}, h_k_pe_output{nullptr}, h_k_pe_output_ref{nullptr};
 
     int mNumRequests{};
     int mMaxSeqLen{};
@@ -287,20 +230,19 @@ protected:
         using tensorrt_llm::runtime::BufferManager;
         using tensorrt_llm::runtime::CudaStream;
         using tensorrt_llm::runtime::ITensor;
-        using tensorrt_llm::runtime::bufferCast;
 
-        auto dtype = nvinfer1::DataType::kHALF;
+        auto dtype = tensorrt_llm::DataType::kHALF;
         if constexpr (std::is_same_v<DataType, float>)
         {
-            dtype = nvinfer1::DataType::kFLOAT;
+            dtype = tensorrt_llm::DataType::kFLOAT;
         }
         else if constexpr (std::is_same_v<DataType, half>)
         {
-            dtype = nvinfer1::DataType::kHALF;
+            dtype = tensorrt_llm::DataType::kHALF;
         }
         else if constexpr (std::is_same_v<DataType, __nv_bfloat16>)
         {
-            dtype = nvinfer1::DataType::kBF16;
+            dtype = tensorrt_llm::DataType::kBF16;
         }
         else
         {
@@ -309,17 +251,17 @@ protected:
         auto cache_dtype = dtype;
         if constexpr (std::is_same_v<TCache, __nv_fp8_e4m3>)
         {
-            cache_dtype = nvinfer1::DataType::kFP8;
+            cache_dtype = tensorrt_llm::DataType::kFP8;
             this->h_kv_scale_orig_quant
-                = tensorrt_llm::runtime::BufferManager::pinned(ITensor::makeShape({1}), nvinfer1::DataType::kFLOAT);
-            this->d_kv_scale_orig_quant
-                = tensorrt_llm::runtime::BufferManager::gpuSync(ITensor::makeShape({1}), nvinfer1::DataType::kFLOAT);
+                = tensorrt_llm::runtime::BufferManager::pinned(ITensor::makeShape({1}), tensorrt_llm::DataType::kFLOAT);
+            this->d_kv_scale_orig_quant = tensorrt_llm::runtime::BufferManager::gpuSync(
+                ITensor::makeShape({1}), tensorrt_llm::DataType::kFLOAT);
             this->h_kv_scale_quant_orig
-                = tensorrt_llm::runtime::BufferManager::pinned(ITensor::makeShape({1}), nvinfer1::DataType::kFLOAT);
-            this->d_kv_scale_quant_orig
-                = tensorrt_llm::runtime::BufferManager::gpuSync(ITensor::makeShape({1}), nvinfer1::DataType::kFLOAT);
-            auto* kv_scale_orig_quant_ptr = bufferCast<float>(*(this->h_kv_scale_orig_quant));
-            auto* kv_scale_quant_orig_ptr = bufferCast<float>(*(this->h_kv_scale_quant_orig));
+                = tensorrt_llm::runtime::BufferManager::pinned(ITensor::makeShape({1}), tensorrt_llm::DataType::kFLOAT);
+            this->d_kv_scale_quant_orig = tensorrt_llm::runtime::BufferManager::gpuSync(
+                ITensor::makeShape({1}), tensorrt_llm::DataType::kFLOAT);
+            auto* kv_scale_orig_quant_ptr = this->h_kv_scale_orig_quant->template getBufferPtr<float>();
+            auto* kv_scale_quant_orig_ptr = this->h_kv_scale_quant_orig->template getBufferPtr<float>();
             float kv_scale_orig_quant = 2.0f;
             kv_scale_orig_quant_ptr[0] = kv_scale_orig_quant;
             kv_scale_quant_orig_ptr[0] = 1.0 / kv_scale_orig_quant;
@@ -333,17 +275,17 @@ protected:
             static_assert(std::is_same_v<DataType, TCache>, "TCache must be the same type as DataType");
         }
         this->h_cu_seq_lens = tensorrt_llm::runtime::BufferManager::pinned(
-            ITensor::makeShape({this->mNumRequests + 1}), nvinfer1::DataType::kINT64);
+            ITensor::makeShape({this->mNumRequests + 1}), tensorrt_llm::DataType::kINT64);
         this->h_cu_ctx_cached_kv_lens = tensorrt_llm::runtime::BufferManager::pinned(
-            ITensor::makeShape({this->mNumRequests + 1}), nvinfer1::DataType::kINT64);
+            ITensor::makeShape({this->mNumRequests + 1}), tensorrt_llm::DataType::kINT64);
         this->d_cu_seq_lens = tensorrt_llm::runtime::BufferManager::gpuSync(
-            ITensor::makeShape({this->mNumRequests + 1}), nvinfer1::DataType::kINT64);
+            ITensor::makeShape({this->mNumRequests + 1}), tensorrt_llm::DataType::kINT64);
         this->d_cu_ctx_cached_kv_lens = tensorrt_llm::runtime::BufferManager::gpuSync(
-            ITensor::makeShape({this->mNumRequests + 1}), nvinfer1::DataType::kINT64);
+            ITensor::makeShape({this->mNumRequests + 1}), tensorrt_llm::DataType::kINT64);
         {
             // set random sequence length
-            auto* cu_seq_lens_temp_ptr = bufferCast<int64_t>(*(this->h_cu_seq_lens));
-            auto* cu_ctx_cached_kv_lens_temp_ptr = bufferCast<int64_t>(*(this->h_cu_ctx_cached_kv_lens));
+            auto* cu_seq_lens_temp_ptr = this->h_cu_seq_lens->template getBufferPtr<int64_t>();
+            auto* cu_ctx_cached_kv_lens_temp_ptr = this->h_cu_ctx_cached_kv_lens->template getBufferPtr<int64_t>();
             cu_seq_lens_temp_ptr[0] = 0;
             cu_ctx_cached_kv_lens_temp_ptr[0] = 0;
             for (int i = 1; i <= this->mNumRequests; i++)
@@ -390,9 +332,9 @@ protected:
                 this->mTokensPerBlock, this->mLoraSize + this->mRopeSize}),
             cache_dtype);
         this->h_offset_tensor = tensorrt_llm::runtime::BufferManager::pinned(
-            ITensor::makeShape({this->mNumRequests, 2, this->mMaxBlockPerSeq}), nvinfer1::DataType::kINT32);
+            ITensor::makeShape({this->mNumRequests, 2, this->mMaxBlockPerSeq}), tensorrt_llm::DataType::kINT32);
         this->h_compressed_offset_tensor = tensorrt_llm::runtime::BufferManager::pinned(
-            ITensor::makeShape({this->mNumRequests, 2, this->mMaxBlockPerSeq}), nvinfer1::DataType::kINT32);
+            ITensor::makeShape({this->mNumRequests, 2, this->mMaxBlockPerSeq}), tensorrt_llm::DataType::kINT32);
         this->d_kv_cache_tensor = tensorrt_llm::runtime::BufferManager::gpuSync(
             ITensor::makeShape({this->mNumRequests, 2, this->mMaxBlockPerSeq, this->mNumHeadsUncompressed,
                 this->mTokensPerBlock, this->mUncompressedHeadSize + this->mRopeSize}),
@@ -406,16 +348,16 @@ protected:
                 this->mTokensPerBlock, this->mLoraSize + this->mRopeSize}),
             cache_dtype);
         this->d_offset_tensor = tensorrt_llm::runtime::BufferManager::gpuSync(
-            ITensor::makeShape({this->mNumRequests, 2, this->mMaxBlockPerSeq}), nvinfer1::DataType::kINT32);
+            ITensor::makeShape({this->mNumRequests, 2, this->mMaxBlockPerSeq}), tensorrt_llm::DataType::kINT32);
         this->d_compressed_offset_tensor = tensorrt_llm::runtime::BufferManager::gpuSync(
-            ITensor::makeShape({this->mNumRequests, 2, this->mMaxBlockPerSeq}), nvinfer1::DataType::kINT32);
+            ITensor::makeShape({this->mNumRequests, 2, this->mMaxBlockPerSeq}), tensorrt_llm::DataType::kINT32);
         {
-            auto* kv_cache_ptr = bufferCast<DataType>(*(this->h_kv_cache_tensor));
-            auto* kv_cache_ref_ptr = bufferCast<DataType>(*(this->h_kv_cache_tensor_ref));
-            auto* compressed_kv_cache_ptr = bufferCast<TCache>(*(this->h_compressed_kv_cache_tensor));
-            auto* compressed_kv_cache_ref_ptr = bufferCast<TCache>(*(this->h_compressed_kv_cache_tensor_ref));
-            auto* offset_ptr = bufferCast<int32_t>(*(this->h_offset_tensor));
-            auto* compressed_offset_ptr = bufferCast<int32_t>(*(this->h_compressed_offset_tensor));
+            auto* kv_cache_ptr = this->h_kv_cache_tensor->template getBufferPtr<DataType>();
+            auto* kv_cache_ref_ptr = this->h_kv_cache_tensor_ref->template getBufferPtr<DataType>();
+            auto* compressed_kv_cache_ptr = this->h_compressed_kv_cache_tensor->template getBufferPtr<TCache>();
+            auto* compressed_kv_cache_ref_ptr = this->h_compressed_kv_cache_tensor_ref->template getBufferPtr<TCache>();
+            auto* offset_ptr = this->h_offset_tensor->template getBufferPtr<int32_t>();
+            auto* compressed_offset_ptr = this->h_compressed_offset_tensor->template getBufferPtr<int32_t>();
             fillArrayDataWithMod(compressed_kv_cache_ptr, this->h_compressed_kv_cache_tensor->getSize());
             fillArrayDataWithMod(compressed_kv_cache_ref_ptr, this->h_compressed_kv_cache_tensor_ref->getSize());
             memsetZeroHost<DataType>(kv_cache_ptr, this->h_kv_cache_tensor->getSize());
@@ -449,45 +391,18 @@ protected:
         this->d_k_pe_output = tensorrt_llm::runtime::BufferManager::gpuSync(
             ITensor::makeShape({this->mTotalCachedTokens, this->mRopeSize}), dtype);
         {
-            auto* compressed_kv_output_ptr = bufferCast<DataType>(*(this->h_compressed_kv_output));
-            auto* compressed_kv_output_ref_ptr = bufferCast<DataType>(*(this->h_compressed_kv_output_ref));
+            auto* compressed_kv_output_ptr = this->h_compressed_kv_output->template getBufferPtr<DataType>();
+            auto* compressed_kv_output_ref_ptr = this->h_compressed_kv_output_ref->template getBufferPtr<DataType>();
             memsetZeroHost<DataType>(compressed_kv_output_ptr, this->h_compressed_kv_output->getSize());
             memsetZeroHost<DataType>(compressed_kv_output_ref_ptr, this->h_compressed_kv_output_ref->getSize());
             cudaMemcpy(this->d_compressed_kv_output->data(), this->h_compressed_kv_output->data(),
                 this->h_compressed_kv_output->getSizeInBytes(), cudaMemcpyHostToDevice);
 
-            auto* k_pe_output_ptr = bufferCast<DataType>(*(this->h_k_pe_output));
-            auto* k_pe_output_ref_ptr = bufferCast<DataType>(*(this->h_k_pe_output_ref));
+            auto* k_pe_output_ptr = this->h_k_pe_output->template getBufferPtr<DataType>();
+            auto* k_pe_output_ref_ptr = this->h_k_pe_output_ref->template getBufferPtr<DataType>();
             memsetZeroHost<DataType>(k_pe_output_ptr, this->h_k_pe_output->getSize());
             memsetZeroHost<DataType>(k_pe_output_ref_ptr, this->h_k_pe_output_ref->getSize());
             cudaMemcpy(this->d_k_pe_output->data(), this->h_k_pe_output->data(), this->h_k_pe_output->getSizeInBytes(),
-                cudaMemcpyHostToDevice);
-        }
-        // k, v, k_pe for setPagedKvCacheForMLAKernel (kernel 2)
-        this->h_k_tensor = tensorrt_llm::runtime::BufferManager::pinned(
-            ITensor::makeShape({this->mTotalTokens, this->mNumHeadsUncompressed, this->mUncompressedHeadSize}), dtype);
-        this->h_v_tensor = tensorrt_llm::runtime::BufferManager::pinned(
-            ITensor::makeShape({this->mTotalTokens, this->mNumHeadsUncompressed, this->mUncompressedHeadSize}), dtype);
-        this->h_k_pe_tensor = tensorrt_llm::runtime::BufferManager::pinned(
-            ITensor::makeShape({this->mTotalTokens, this->mNumHeadsCompressed, this->mRopeSize}), dtype);
-        this->d_k_tensor = tensorrt_llm::runtime::BufferManager::gpuSync(
-            ITensor::makeShape({this->mTotalTokens, this->mNumHeadsUncompressed, this->mUncompressedHeadSize}), dtype);
-        this->d_v_tensor = tensorrt_llm::runtime::BufferManager::gpuSync(
-            ITensor::makeShape({this->mTotalTokens, this->mNumHeadsUncompressed, this->mUncompressedHeadSize}), dtype);
-        this->d_k_pe_tensor = tensorrt_llm::runtime::BufferManager::gpuSync(
-            ITensor::makeShape({this->mTotalTokens, this->mNumHeadsCompressed, this->mRopeSize}), dtype);
-        {
-            auto* k_ptr = bufferCast<DataType>(*(this->h_k_tensor));
-            auto* v_ptr = bufferCast<DataType>(*(this->h_v_tensor));
-            auto* k_pe_ptr = bufferCast<DataType>(*(this->h_k_pe_tensor));
-            fillArrayDataWithMod(k_ptr, this->h_k_tensor->getSize());
-            fillArrayDataWithMod(v_ptr, this->h_v_tensor->getSize());
-            fillArrayDataWithMod(k_pe_ptr, this->h_k_pe_tensor->getSize());
-            cudaMemcpy(this->d_k_tensor->data(), this->h_k_tensor->data(), this->h_k_tensor->getSizeInBytes(),
-                cudaMemcpyHostToDevice);
-            cudaMemcpy(this->d_v_tensor->data(), this->h_v_tensor->data(), this->h_v_tensor->getSizeInBytes(),
-                cudaMemcpyHostToDevice);
-            cudaMemcpy(this->d_k_pe_tensor->data(), this->h_k_pe_tensor->data(), this->h_k_pe_tensor->getSizeInBytes(),
                 cudaMemcpyHostToDevice);
         }
         return true;
@@ -495,16 +410,15 @@ protected:
 
     void PerformLoadPagedKV()
     {
-        using tensorrt_llm::runtime::bufferCast;
-        auto* compressed_kv_output_ptr = bufferCast<DataType>(*(this->d_compressed_kv_output));
-        auto* k_pe_output_ptr = bufferCast<DataType>(*(this->d_k_pe_output));
-        auto* compressed_kv_cache_ptr = bufferCast<TCache>(*(this->d_compressed_kv_cache_tensor));
-        auto* offset_ptr = bufferCast<int32_t>(*(this->d_compressed_offset_tensor));
-        auto* cu_ctx_cached_kv_lens_ptr = bufferCast<int64_t>(*(this->d_cu_ctx_cached_kv_lens));
+        auto* compressed_kv_output_ptr = this->d_compressed_kv_output->template getBufferPtr<DataType>();
+        auto* k_pe_output_ptr = this->d_k_pe_output->template getBufferPtr<DataType>();
+        auto* compressed_kv_cache_ptr = this->d_compressed_kv_cache_tensor->template getBufferPtr<TCache>();
+        auto* offset_ptr = this->d_compressed_offset_tensor->template getBufferPtr<int32_t>();
+        auto* cu_ctx_cached_kv_lens_ptr = this->d_cu_ctx_cached_kv_lens->template getBufferPtr<int64_t>();
         float* kv_scale_quant_orig_ptr = nullptr;
         if constexpr (std::is_same_v<TCache, __nv_fp8_e4m3>)
         {
-            kv_scale_quant_orig_ptr = bufferCast<float>(*(this->d_kv_scale_quant_orig));
+            kv_scale_quant_orig_ptr = this->d_kv_scale_quant_orig->template getBufferPtr<float>();
         }
         tensorrt_llm::kernels::KVBlockArray kv_cache(this->mNumRequests, this->mMaxBlockPerSeq, this->mTokensPerBlock,
             sizeof(TCache) * 1 * (this->mLoraSize + this->mRopeSize), 0, 0, 0, 0, compressed_kv_cache_ptr, nullptr,
@@ -521,51 +435,21 @@ protected:
 
     void PerformLoadPagedKVRef()
     {
-        using tensorrt_llm::runtime::bufferCast;
-        auto* compressed_kv_output_ptr = bufferCast<DataType>(*(this->h_compressed_kv_output_ref));
-        auto* k_pe_output_ptr = bufferCast<DataType>(*(this->h_k_pe_output_ref));
-        auto* compressed_kv_cache_ptr = bufferCast<TCache>(*(this->h_compressed_kv_cache_tensor));
-        auto* offset_ptr = bufferCast<int32_t>(*(this->h_compressed_offset_tensor));
-        auto* cu_ctx_cached_kv_lens_ptr = bufferCast<int64_t>(*(this->h_cu_ctx_cached_kv_lens));
+        auto* compressed_kv_output_ptr = this->h_compressed_kv_output_ref->template getBufferPtr<DataType>();
+        auto* k_pe_output_ptr = this->h_k_pe_output_ref->template getBufferPtr<DataType>();
+        auto* compressed_kv_cache_ptr = this->h_compressed_kv_cache_tensor->template getBufferPtr<TCache>();
+        auto* offset_ptr = this->h_compressed_offset_tensor->template getBufferPtr<int32_t>();
+        auto* cu_ctx_cached_kv_lens_ptr = this->h_cu_ctx_cached_kv_lens->template getBufferPtr<int64_t>();
         float* kv_scale_quant_orig_ptr = nullptr;
         if constexpr (std::is_same_v<TCache, __nv_fp8_e4m3>)
         {
-            kv_scale_quant_orig_ptr = bufferCast<float>(*(this->h_kv_scale_quant_orig));
+            kv_scale_quant_orig_ptr = this->h_kv_scale_quant_orig->template getBufferPtr<float>();
         }
         tensorrt_llm::kernels::KVBlockArray kv_cache(this->mNumRequests, this->mMaxBlockPerSeq, this->mTokensPerBlock,
             sizeof(TCache) * 1 * (this->mLoraSize + this->mRopeSize), 0, 0, 0, 0, compressed_kv_cache_ptr, nullptr,
             reinterpret_cast<tensorrt_llm::kernels::KVBlockArrayForContextFMHA::DataType*>(offset_ptr));
         loadPagedKvKernelRef<DataType, TCache>(compressed_kv_output_ptr, k_pe_output_ptr, kv_cache, this->mNumRequests,
             cu_ctx_cached_kv_lens_ptr, this->mLoraSize, this->mRopeSize, kv_scale_quant_orig_ptr);
-    }
-
-    void PerformSetPagedKV()
-    {
-        using tensorrt_llm::runtime::bufferCast;
-        auto* k_ptr = bufferCast<DataType>(*(this->d_k_tensor));
-        auto* v_ptr = bufferCast<DataType>(*(this->d_v_tensor));
-        auto* k_pe_ptr = bufferCast<DataType>(*(this->d_k_pe_tensor));
-        auto* kv_cache_ptr = bufferCast<DataType>(*(this->d_kv_cache_tensor));
-        auto* cu_seq_lens_ptr = bufferCast<int64_t>(*(this->d_cu_seq_lens));
-        tensorrt_llm::kernels::invokeMLASetPagedKV<DataType>(kv_cache_ptr, k_ptr, v_ptr, k_pe_ptr, this->mNumRequests,
-            cu_seq_lens_ptr, this->mMaxSeqLen, this->mNumHeadsUncompressed, this->mUncompressedHeadSize,
-            this->mRopeSize, this->mTokensPerBlock, this->mKvTokenStride, this->mStream->get());
-        cudaStreamSynchronize(this->mStream->get());
-        cudaMemcpy(this->h_kv_cache_tensor->data(), this->d_kv_cache_tensor->data(),
-            this->d_kv_cache_tensor->getSizeInBytes(), cudaMemcpyDeviceToHost);
-    }
-
-    void PerformSetPagedKVRef()
-    {
-        using tensorrt_llm::runtime::bufferCast;
-        auto* k_ptr = bufferCast<DataType>(*(this->h_k_tensor));
-        auto* v_ptr = bufferCast<DataType>(*(this->h_v_tensor));
-        auto* k_pe_ptr = bufferCast<DataType>(*(this->h_k_pe_tensor));
-        auto* kv_cache_ptr = bufferCast<DataType>(*(this->h_kv_cache_tensor_ref));
-        auto* cu_seq_lens_ptr = bufferCast<int64_t>(*(this->h_cu_seq_lens));
-        setPagedKvCacheForMLAKernelRef(kv_cache_ptr, k_ptr, v_ptr, k_pe_ptr, this->mNumRequests, cu_seq_lens_ptr,
-            this->mMaxSeqLen, this->mNumHeadsUncompressed, this->mUncompressedHeadSize, this->mRopeSize,
-            this->mTokensPerBlock, this->mKvTokenStride);
     }
 
     template <typename T>
@@ -593,7 +477,6 @@ TYPED_TEST_SUITE(MlaPreprocessTest, MLATypes);
 
 TYPED_TEST(MlaPreprocessTest, MLAPreprocessDefault)
 {
-    using tensorrt_llm::runtime::bufferCast;
     using DataType = typename TestFixture::DataType;
     using TCache = typename TestFixture::TCache;
     this->mNumRequests = 8;
@@ -607,24 +490,14 @@ TYPED_TEST(MlaPreprocessTest, MLAPreprocessDefault)
         this->PerformLoadPagedKV();
         sync_check_cuda_error(this->mStream->get());
         this->PerformLoadPagedKVRef();
-        auto* compressed_kv_output_ptr = bufferCast<DataType>(*(this->h_compressed_kv_output));
-        auto* k_pe_output_ptr = bufferCast<DataType>(*(this->h_k_pe_output));
-        auto* compressed_kv_output_ref_ptr = bufferCast<DataType>(*(this->h_compressed_kv_output_ref));
-        auto* k_pe_output_ref_ptr = bufferCast<DataType>(*(this->h_k_pe_output_ref));
+        auto* compressed_kv_output_ptr = this->h_compressed_kv_output->template getBufferPtr<DataType>();
+        auto* k_pe_output_ptr = this->h_k_pe_output->template getBufferPtr<DataType>();
+        auto* compressed_kv_output_ref_ptr = this->h_compressed_kv_output_ref->template getBufferPtr<DataType>();
+        auto* k_pe_output_ref_ptr = this->h_k_pe_output_ref->template getBufferPtr<DataType>();
         allEqual = this->CheckEqual(
             compressed_kv_output_ref_ptr, compressed_kv_output_ptr, this->h_compressed_kv_output->getSize());
         EXPECT_TRUE(allEqual);
         allEqual = this->CheckEqual(k_pe_output_ref_ptr, k_pe_output_ptr, this->h_k_pe_output->getSize());
-        EXPECT_TRUE(allEqual);
-    }
-
-    {
-        this->PerformSetPagedKV();
-        sync_check_cuda_error(this->mStream->get());
-        this->PerformSetPagedKVRef();
-        auto* kv_cache_ptr = bufferCast<DataType>(*(this->h_kv_cache_tensor));
-        auto* kv_cache_ref_ptr = bufferCast<DataType>(*(this->h_kv_cache_tensor_ref));
-        allEqual = this->CheckEqual(kv_cache_ref_ptr, kv_cache_ptr, this->h_kv_cache_tensor->getSize());
         EXPECT_TRUE(allEqual);
     }
 }

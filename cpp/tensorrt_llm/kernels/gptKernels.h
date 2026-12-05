@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include "tensorrt_llm/common/config.h"
+#include "tensorrt_llm/common/tllmDataType.h"
 #include "tensorrt_llm/kernels/contextFusedMultiHeadAttention/fused_multihead_attention_common.h"
 #include "tensorrt_llm/runtime/iTensor.h"
 #include <cstdint>
@@ -22,8 +24,8 @@
 #include <cuda_runtime.h>
 #include <sstream>
 
-namespace tensorrt_llm
-{
+TRTLLM_NAMESPACE_BEGIN
+
 namespace kernels
 {
 
@@ -60,6 +62,7 @@ enum class PositionEmbeddingType : int8_t
     kCHATGLM = 7,
     kYARN = 8,
     kROPE_M = 9,
+    kDEFERRED = 10,
 };
 
 enum class RotaryScalingType : int8_t
@@ -68,7 +71,9 @@ enum class RotaryScalingType : int8_t
     kLINEAR = 1,
     kDYNAMIC = 2,
     kLONG = 3,
-    kLLAMA3 = 4
+    kLLAMA3 = 4,
+    kYARN = 5,
+    kMROPE = 6
 };
 
 struct BlockSparseParams
@@ -114,6 +119,10 @@ struct BuildDecoderInfoParams
     int* seqQOffsets;
     // The offsets to the 1st token in each sequence of KV buffer. Shape: [batchSize+1].
     int* seqKVOffsets;
+    // Precomputed offsets to the 1st token in each sequence of Q buffer. Shape: [batchSize+1].
+    int const* precomputedSeqQOffsets;
+    // Precomputed offsets to the 1st token in each sequence of KV buffer. Shape: [batchSize+1].
+    int const* precomputedSeqKVOffsets;
     // The number of padded tokens in the corresponding padded tensor before the current token, for Decoder. Shape:
     // [numTokens].
     int* paddingOffsets;
@@ -144,8 +153,10 @@ struct BuildDecoderInfoParams
 
     // Scales for fmha only.
     // The scale to dequant Q/Kv input.
-    float const* dequantScaleQ;
-    float const* dequantScaleKv;
+    float const* dequantScaleQkv;
+    // Whether to use separate scales for Q/K/V.
+    bool separateQkvScales;
+
     // The scale to quant O output.
     float const* quantScaleO;
     // The fmha bmm1 host scale (1.0f / sqrt(headSize) by default).
@@ -165,7 +176,7 @@ struct BuildDecoderInfoParams
     // We will apply the limited_length_causal mask when there are not enough kv cache.
     int attentionWindowSize;
     // The number of sink tokens in the kv cache.
-    int sinkTokenLength;
+    int sinkTokenLength{0};
     // The number of tokens in total. It's \sum_{ii=0}^{batchSize} seqLengths[ii].
     int numTokens;
     // Remove padding or not.
@@ -220,29 +231,23 @@ struct BuildDecoderInfoParams
     std::string toString() const
     {
         std::stringstream ss;
+        auto printTensor = [&ss](char const* name, void* ptr, tensorrt_llm::Dims shape)
+        {
+            ss << name << ": ";
+            if (ptr)
+                ss << *(runtime::ITensor::wrap((void*) ptr, tensorrt_llm::DataType::kINT32, shape));
+            else
+                ss << "nullptr";
+            ss << std::endl;
+        };
         ss << "BuildDecoderInfoParams ====================" << std::endl;
-        ss << "seqQOffsets: "
-           << *(runtime::ITensor::wrap(
-                  (void*) seqQOffsets, nvinfer1::DataType::kINT32, runtime::ITensor::makeShape({batchSize})))
-           << std::endl;
-        ss << "seqKVOffsets: "
-           << *(runtime::ITensor::wrap(
-                  (void*) seqKVOffsets, nvinfer1::DataType::kINT32, runtime::ITensor::makeShape({batchSize})))
-           << std::endl;
-        ss << "paddingOffsets: "
-           << *(runtime::ITensor::wrap(
-                  (void*) paddingOffsets, nvinfer1::DataType::kINT32, runtime::ITensor::makeShape({batchSize})))
-           << std::endl;
-        ss << "tokensInfo: "
-           << *(runtime::ITensor::wrap(
-                  (void*) tokensInfo, nvinfer1::DataType::kINT32, runtime::ITensor::makeShape({numTokens * 2})))
-           << std::endl;
+        printTensor("seqQOffsets", seqQOffsets, runtime::ITensor::makeShape({batchSize}));
+        printTensor("seqKVOffsets", seqKVOffsets, runtime::ITensor::makeShape({batchSize}));
+        printTensor("paddingOffsets", paddingOffsets, runtime::ITensor::makeShape({batchSize}));
+        printTensor("tokensInfo", tokensInfo, runtime::ITensor::makeShape({numTokens * 2}));
         if (encoderPaddingOffsets != nullptr)
         {
-            ss << "encoderPaddingOffsets: "
-               << *(runtime::ITensor::wrap((void*) encoderPaddingOffsets, nvinfer1::DataType::kINT32,
-                      runtime::ITensor::makeShape({batchSize})))
-               << std::endl;
+            printTensor("encoderPaddingOffsets", encoderPaddingOffsets, runtime::ITensor::makeShape({batchSize}));
         }
         ss << "attentionMask: " << static_cast<void*>(attentionMask) << std::endl;
         ss << "seqQLengths: " << seqQLengths << std::endl;
@@ -273,4 +278,5 @@ template <typename T>
 void invokeBuildDecoderInfo(BuildDecoderInfoParams<T> const& params, cudaStream_t stream);
 
 } // namespace kernels
-} // namespace tensorrt_llm
+
+TRTLLM_NAMESPACE_END

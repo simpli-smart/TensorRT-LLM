@@ -52,18 +52,18 @@ def _run_llmapi_example(llm_root, engine_dir, llm_venv, script_name: str,
 
     # Create llm models softlink to avoid duplicated downloading for llm api example
     src_dst_dict = {
-        # TinyLlama-1.1B-Chat-v1.0
+        # TinyLlama-1.1B-Chat-v1.0 (requested by the llm-api example scripts)
         f"{llm_models_root()}/llama-models-v2/TinyLlama-1.1B-Chat-v1.0":
         f"{llm_venv.get_working_directory()}/TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+        # Qwen3-0.6B
+        f"{llm_models_root()}/Qwen3/Qwen3-0.6B":
+        f"{llm_venv.get_working_directory()}/Qwen3/Qwen3-0.6B",
         # vicuna-7b-v1.3
         f"{llm_models_root()}/vicuna-7b-v1.3":
         f"{llm_venv.get_working_directory()}/lmsys/vicuna-7b-v1.3",
         # medusa-vicuna-7b-v1.3
         f"{llm_models_root()}/medusa-vicuna-7b-v1.3":
         f"{llm_venv.get_working_directory()}/FasterDecoding/medusa-vicuna-7b-v1.3",
-        # llama3.1-medusa-8b-hf_v0.1
-        f"{llm_models_root()}/llama3.1-medusa-8b-hf_v0.1":
-        f"{llm_venv.get_working_directory()}/nvidia/Llama-3.1-8B-Medusa-FP8",
         # Llama-3.1-8B-Instruct
         f"{llm_models_root()}/llama-3.1-model/Llama-3.1-8B-Instruct":
         f"{llm_venv.get_working_directory()}/meta-llama/Llama-3.1-8B-Instruct",
@@ -110,7 +110,16 @@ def test_llmapi_example_inference_async_streaming(llm_root, engine_dir,
 
 
 def test_llmapi_example_multilora(llm_root, engine_dir, llm_venv):
-    _run_llmapi_example(llm_root, engine_dir, llm_venv, "llm_multilora.py")
+    cmd_line_args = [
+        "--chatbot_lora_dir",
+        f"{llm_models_root()}/llama-models-v2/sft-tiny-chatbot",
+        "--mental_health_lora_dir",
+        f"{llm_models_root()}/llama-models-v2/TinyLlama-1.1B-Chat-v1.0-mental-health-conversational",
+        "--tarot_lora_dir",
+        f"{llm_models_root()}/llama-models-v2/tinyllama-tarot-v1"
+    ]
+    _run_llmapi_example(llm_root, engine_dir, llm_venv, "llm_multilora.py",
+                        *cmd_line_args)
 
 
 def test_llmapi_example_guided_decoding(llm_root, engine_dir, llm_venv):
@@ -155,11 +164,22 @@ def test_llmapi_speculative_decoding_ngram(llm_root, engine_dir, llm_venv):
                         "llm_speculative_decoding.py", "NGRAM")
 
 
-@pytest.mark.skip(reason="https://nvbugs/5365825")
+@pytest.mark.skip(reason="https://nvbugs/5365825"
+                  )  # maybe unrelated, but this test will always timeout
 def test_llmapi_sampling(llm_root, engine_dir, llm_venv):
     _run_llmapi_example(llm_root, engine_dir, llm_venv, "llm_sampling.py")
 
 
-@pytest.mark.skip(reason="https://nvbugs/5365825")
+@pytest.mark.skip(reason="https://nvbugs/5365825"
+                  )  # maybe unrelated, but this test will always timeout
 def test_llmapi_runtime(llm_root, engine_dir, llm_venv):
     _run_llmapi_example(llm_root, engine_dir, llm_venv, "llm_runtime.py")
+
+
+@pytest.mark.parametrize("model", ["Qwen3/Qwen3-0.6B"])
+def test_llmapi_kv_cache_connector(llm_root, llm_venv, model):
+    script_path = Path(
+        llm_root) / "examples" / "llm-api" / "llm_kv_cache_connector.py"
+    model_path = f"{llm_models_root()}/{model}"
+
+    venv_check_call(llm_venv, [str(script_path), model_path])

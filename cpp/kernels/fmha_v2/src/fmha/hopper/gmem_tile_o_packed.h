@@ -1,13 +1,18 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2011-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: NVIDIA TensorRT Source Code License Agreement
+ * SPDX-FileCopyrightText: Copyright (c) 2011-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
  *
- * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
- * property and proprietary rights in and to this material, related
- * documentation and any modifications thereto. Any use, reproduction,
- * disclosure or distribution of this material and related documentation
- * without an express license agreement from NVIDIA CORPORATION or
- * its affiliates is strictly prohibited.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
 
 #pragma once
@@ -36,77 +41,44 @@ struct Gmem_tile_o_hopper_16bits
     using Mma_tile = typename Traits::template Mma_tile<Cta_tile>;
 
     // The number of elements per STG.
-    enum
-    {
-        ELEMENTS_PER_STG = 2
-    };
+    static constexpr int ELEMENTS_PER_STG = 2;
 
     // The size in bytes of each element.
-    enum
-    {
-        BYTES_PER_ELEMENT = 2
-    };
+    static constexpr int BYTES_PER_ELEMENT = 2;
 
     // The size of each STG.
-    enum
-    {
-        BYTES_PER_STG = ELEMENTS_PER_STG * BYTES_PER_ELEMENT
-    };
+    static constexpr int BYTES_PER_STG = ELEMENTS_PER_STG * BYTES_PER_ELEMENT;
 
     // The size of a row in bytes.
-    enum
-    {
-        BYTES_PER_ROW = Cta_tile::VALID_N * BYTES_PER_ELEMENT
-    };
+    static constexpr int BYTES_PER_ROW = Cta_tile::VALID_N * BYTES_PER_ELEMENT;
 
     // The number of rows accessed by each thread.
-    enum
-    {
-        ROWS_PER_THREAD = Mma_tile::M_PER_MMA / 8 / Cta_tile::WARPS_PER_CTA
-    };
+    static constexpr int ROWS_PER_THREAD = Mma_tile::M_PER_MMA / 8 / Cta_tile::WARPS_PER_CTA;
 
-    enum
-    {
-        ROWS = Cta_tile::M
-    };
+    static constexpr int ROWS = Cta_tile::M;
 
     // The number of columns access by each thread.
     // Note there are 2 elements per reg.
-    enum
-    {
-        COLS_PER_THREAD = Mma_tile::N_PER_MMA / 4 / 2
-    };
+    static constexpr int COLS_PER_THREAD = Mma_tile::N_PER_MMA / 4 / 2;
 
     // The number of valid columns (stored to GMEM) by each thread.
-    enum
-    {
-        VALID_COLS_PER_THREAD_FOR_LAST_MMA = (Cta_tile::VALID_N % Mma_tile::N_PER_MMA) == 0
-            ? COLS_PER_THREAD
-            : (Cta_tile::VALID_N % Mma_tile::N_PER_MMA) / 8
-    };
+    static constexpr int VALID_COLS_PER_THREAD_FOR_LAST_MMA = (Cta_tile::VALID_N % Mma_tile::N_PER_MMA) == 0
+        ? COLS_PER_THREAD
+        : (Cta_tile::VALID_N % Mma_tile::N_PER_MMA) / 8;
 
-    enum
-    {
-        VALID_MMAS_N = fmha::Div_up<Cta_tile::VALID_N, Mma_tile::N_PER_MMA>::VALUE
-    };
+    static constexpr int VALID_MMAS_N = fmha::Div_up<Cta_tile::VALID_N, Mma_tile::N_PER_MMA>::VALUE;
 
     static_assert(Cta_tile::VALID_N % 8 == 0, "The valid head dimension needs to be multiple of 8.");
 
     // The number of accumulator held by each thread, per HGMMA instruction.
-    enum
-    {
-        ELTS_PER_THREAD = ROWS_PER_THREAD * COLS_PER_THREAD
-    };
+    static constexpr int ELTS_PER_THREAD = ROWS_PER_THREAD * COLS_PER_THREAD;
 
     // Currently, we assume for o matrix, GMMA M/N shape matches CTA M/N shape.
     static_assert(Mma_tile::M_PER_MMA == Cta_tile::M && Mma_tile::N_PER_MMA * Mma_tile::MMAS_N == Cta_tile::N,
         "Currently, we assume for o matrix, GMMA M shape matches CTA M shape. ");
 
     // Step N for one quad
-    enum
-    {
-        STEP_N = 8 * BYTES_PER_ELEMENT
-    };
+    static constexpr int STEP_N = 8 * BYTES_PER_ELEMENT;
 
     // Ctor.
     template <typename Params, typename Block_info>
@@ -511,144 +483,81 @@ struct Gmem_tile_o_gmma_32bit_8bit
     using Mma_tile = typename Traits::template Mma_tile<Cta_tile>;
 
     // The number of elements per STG.
-    enum
-    {
-        ELEMENTS_PER_STG = 4
-    };
+    static constexpr int ELEMENTS_PER_STG = 4;
 
     // The size in bytes of each element.
-    enum
-    {
-        BYTES_PER_ELEMENT = 1
-    };
+    static constexpr int BYTES_PER_ELEMENT = 1;
 
     // The size of each STG.
-    enum
-    {
-        BYTES_PER_STG = ELEMENTS_PER_STG * BYTES_PER_ELEMENT
-    };
+    static constexpr int BYTES_PER_STG = ELEMENTS_PER_STG * BYTES_PER_ELEMENT;
 
     // The size of a row in bytes.
-    enum
-    {
-        BYTES_PER_ROW = Cta_tile::VALID_N * BYTES_PER_ELEMENT
-    };
+    static constexpr int BYTES_PER_ROW = Cta_tile::VALID_N * BYTES_PER_ELEMENT;
 
-    enum
-    {
-        ROWS = Cta_tile::M
-    };
+    static constexpr int ROWS = Cta_tile::M;
 
     // The number of rows accessed by each thread.
-    enum
-    {
-        ROWS_PER_THREAD = Mma_tile::M_PER_MMA / 8 / Cta_tile::WARPS_M
-    };
+    static constexpr int ROWS_PER_THREAD = Mma_tile::M_PER_MMA / 8 / Cta_tile::WARPS_M;
 
     static_assert(ROWS_PER_THREAD == 2);
     static_assert(ROWS_PER_THREAD == Mma_tile::ROWS_PER_THREAD);
 
     // The number of columns access by each thread.
     // The number of core matrices in N.
-    enum
-    {
-        COLS_PER_THREAD = Mma_tile::N_PER_MMA / 4 / 2
-    }; // N_PER_MMA = GMMA_N
+    static constexpr int COLS_PER_THREAD = Mma_tile::N_PER_MMA / 4 / 2; // N_PER_MMA = GMMA_N
 
     static_assert(COLS_PER_THREAD == Mma_tile::COLS_PER_THREAD / 2);
     // Assume there is an even number of core matrices, such that we can pack two
     static_assert(COLS_PER_THREAD % 2 == 0);
 
     // Number of valid N columns.
-    enum
-    {
-        VALID_N = Cta_tile::VALID_N
-    };
+    static constexpr int VALID_N = Cta_tile::VALID_N;
 
     // The number of valid columns (stored to GMEM) by each thread.
-    enum
-    {
-        VALID_COLS_PER_THREAD_FOR_LAST_MMA
-        = (VALID_N % Mma_tile::N_PER_MMA) == 0 ? COLS_PER_THREAD : (VALID_N % Mma_tile::N_PER_MMA) / 8
-    };
+    static constexpr int VALID_COLS_PER_THREAD_FOR_LAST_MMA
+        = (VALID_N % Mma_tile::N_PER_MMA) == 0 ? COLS_PER_THREAD : (VALID_N % Mma_tile::N_PER_MMA) / 8;
 
-    enum
-    {
-        VALID_MMAS_N = fmha::Div_up<VALID_N, Mma_tile::N_PER_MMA>::VALUE
-    };
+    static constexpr int VALID_MMAS_N = fmha::Div_up<VALID_N, Mma_tile::N_PER_MMA>::VALUE;
 
     static_assert(VALID_N % 8 == 0, "The valid head dimension needs to be multiple of 8.");
 
     // The number of N elements must be multiple of 16 in order to pack 4 elements as uint32_t.
-    enum
-    {
-        PACK_4_ELTS = VALID_N % 16 == 0
-    };
+    static constexpr int PACK_4_ELTS = VALID_N % 16 == 0;
 
     // The number of accumulator held by each thread, per HGMMA instruction.
-    enum
-    {
-        ELTS_PER_THREAD = ROWS_PER_THREAD * COLS_PER_THREAD * 2
-    };
+    static constexpr int ELTS_PER_THREAD = ROWS_PER_THREAD * COLS_PER_THREAD * 2;
 
     // Currently, we assume for o matrix, GMMA M shape matches CTA M shape.
     static_assert(Mma_tile::M_PER_MMA == Cta_tile::M && Mma_tile::N_PER_MMA * Mma_tile::MMAS_N == Cta_tile::N,
         "Currently, we assume for o matrix, GMMA M/N shape matches CTA M/N shape. ");
 
     // Step N for one quad (pack 4 elements for a thread, so 16 elements for a quad)
-    enum
-    {
-        STEP_N = 16 * BYTES_PER_ELEMENT
-    };
+    static constexpr int STEP_N = 16 * BYTES_PER_ELEMENT;
 
     // The number of head_dimension groups.
-    enum
-    {
-        N_GROUPS = fmha::Div_up<Cta_tile::N * BYTES_PER_ELEMENT, 128>::VALUE
-    };
+    static constexpr int N_GROUPS = fmha::Div_up<Cta_tile::N * BYTES_PER_ELEMENT, 128>::VALUE;
 
     // The head_dimension per group.
-    enum
-    {
-        N_PER_GROUP = Cta_tile::N / N_GROUPS
-    };
+    static constexpr int N_PER_GROUP = Cta_tile::N / N_GROUPS;
 
     static_assert(N_GROUPS * N_PER_GROUP == Cta_tile::N);
 
     // The head_dimension bytes per group
-    enum
-    {
-        N_BYTES_PER_GROUP = Cta_tile::N * BYTES_PER_ELEMENT / N_GROUPS
-    };
+    static constexpr int N_BYTES_PER_GROUP = Cta_tile::N * BYTES_PER_ELEMENT / N_GROUPS;
 
     // Pack 2x4 core matrices, use STSMx4
-    enum
-    {
-        STSM_PER_MMA = COLS_PER_THREAD / 4
-    };
+    static constexpr int STSM_PER_MMA = COLS_PER_THREAD / 4;
 
     // The number of registers per 16x16 block
-    enum
-    {
-        REGS_PER_QUAD = 8
-    };
+    static constexpr int REGS_PER_QUAD = 8;
 
     // Bytes per bank
-    enum
-    {
-        BYTES_PER_BANK = 16
-    };
+    static constexpr int BYTES_PER_BANK = 16;
 
     // The number of banks in N per group
-    enum
-    {
-        N_BANKS_PER_GROUP = N_BYTES_PER_GROUP / BYTES_PER_BANK
-    };
+    static constexpr int N_BANKS_PER_GROUP = N_BYTES_PER_GROUP / BYTES_PER_BANK;
 
-    enum
-    {
-        USE_TMA_STORE = USE_TMA_STORE_
-    };
+    static constexpr int USE_TMA_STORE = USE_TMA_STORE_;
 
     // Ctor.
     template <typename Params, typename Block_info, typename Shared>
@@ -1145,83 +1054,58 @@ struct Gmem_tile_o_qgmma_fp32_16bits
     using Mma_tile = typename Traits::template Mma_tile<Cta_tile>;
 
     // The number of elements per STG.
-    enum
-    {
-        ELEMENTS_PER_STG = 2
-    };
+    static constexpr int ELEMENTS_PER_STG = 2;
 
     // The size in bytes of each element.
-    enum
-    {
-        BYTES_PER_ELEMENT = 2
-    };
+    static constexpr int BYTES_PER_ELEMENT = 2;
 
     // The size of each STG.
-    enum
-    {
-        BYTES_PER_STG = ELEMENTS_PER_STG * BYTES_PER_ELEMENT
-    };
+    static constexpr int BYTES_PER_STG = ELEMENTS_PER_STG * BYTES_PER_ELEMENT;
 
     // The size of a row in bytes.
-    enum
-    {
-        BYTES_PER_ROW = Cta_tile::VALID_N * BYTES_PER_ELEMENT
-    };
+    static constexpr int BYTES_PER_ROW = Cta_tile::VALID_N * BYTES_PER_ELEMENT;
 
     // The number of rows accessed by each thread.
-    enum
-    {
-        ROWS_PER_THREAD = Mma_tile::M_PER_MMA / 8 / Cta_tile::WARPS_PER_CTA
-    };
+    static constexpr int ROWS_PER_THREAD = Mma_tile::M_PER_MMA / 8 / Cta_tile::WARPS_PER_CTA;
 
-    enum
-    {
-        ROWS = Cta_tile::M
-    };
+    static constexpr int ROWS = Cta_tile::M;
 
     // The number of columns access by each thread.
     // Note there are 2 elements per reg.
-    enum
-    {
-        COLS_PER_THREAD = Mma_tile::N_PER_MMA / 4 / 2
-    };
+    static constexpr int COLS_PER_THREAD = Mma_tile::N_PER_MMA / 4 / 2;
 
     // The number of valid columns (stored to GMEM) by each thread.
-    enum
-    {
-        VALID_COLS_PER_THREAD_FOR_LAST_MMA = (Cta_tile::VALID_N % Mma_tile::N_PER_MMA) == 0
-            ? COLS_PER_THREAD
-            : (Cta_tile::VALID_N % Mma_tile::N_PER_MMA) / 8
-    };
+    static constexpr int VALID_COLS_PER_THREAD_FOR_LAST_MMA = (Cta_tile::VALID_N % Mma_tile::N_PER_MMA) == 0
+        ? COLS_PER_THREAD
+        : (Cta_tile::VALID_N % Mma_tile::N_PER_MMA) / 8;
 
-    enum
-    {
-        VALID_MMAS_N = fmha::Div_up<Cta_tile::VALID_N, Mma_tile::N_PER_MMA>::VALUE
-    };
+    static constexpr int VALID_MMAS_N = fmha::Div_up<Cta_tile::VALID_N, Mma_tile::N_PER_MMA>::VALUE;
 
     static_assert(Cta_tile::VALID_N % 8 == 0, "The valid head dimension needs to be multiple of 8.");
 
     // The number of accumulator held by each thread, per HGMMA instruction.
-    enum
-    {
-        ELTS_PER_THREAD = ROWS_PER_THREAD * COLS_PER_THREAD
-    };
+    static constexpr int ELTS_PER_THREAD = ROWS_PER_THREAD * COLS_PER_THREAD;
 
     // Currently, we assume for o matrix, GMMA M/N shape matches CTA M/N shape.
     static_assert(Mma_tile::M_PER_MMA == Cta_tile::M && Mma_tile::N_PER_MMA * Mma_tile::MMAS_N == Cta_tile::N,
         "Currently, we assume for o matrix, GMMA M shape matches CTA M shape. ");
 
     // Step N for one quad
-    enum
-    {
-        STEP_N = 8 * BYTES_PER_ELEMENT
-    };
+    static constexpr int STEP_N = 8 * BYTES_PER_ELEMENT;
 
     // Ctor.
     template <typename Params, typename Block_info, typename Shared>
     inline __device__ Gmem_tile_o_qgmma_fp32_16bits(
         Params const& params, Block_info const& block_info, Shared&&, int tidx, int cta_row_offset = 0)
         : params_o_stride_in_bytes_(params.o_stride_in_bytes)
+        , params_scale_bmm2_(
+#ifdef GENERATE_CUBIN
+              // Specialized for trt-llm generated cubins only.
+              params.scale_bmm2_d ? *params.scale_bmm2_d : params.scale_bmm2
+#else
+              params.scale_bmm2
+#endif
+              )
         , actual_seqlen_(block_info.actual_seqlen)
         , o_ptr_(reinterpret_cast<char*>(params.o_ptr))
     {
@@ -1251,21 +1135,24 @@ struct Gmem_tile_o_qgmma_fp32_16bits
     inline __device__ void store(Accumulators const (&acc)[M][N])
     {
         int64_t const step_m = 8 * params_o_stride_in_bytes_;
-        // we assume M = 1. some shortcuts.
-        static_assert(M == 1);
-
-#define STORE_COLUMN(idx)                                                                                              \
-    {                                                                                                                  \
-        float _reg0 = acc[0][mma_ni].elt(((ci + 0) * ROWS_PER_THREAD + ri) * 2 + idx);                                 \
-        float _reg1 = acc[0][mma_ni].elt(((ci + 1) * ROWS_PER_THREAD + ri) * 2 + idx);                                 \
-        static_assert(std::is_same_v<Output_type, bf16_t> || std::is_same_v<Output_type, fp16_t>);                     \
-        uint32_t _out = fmha::float2_to_16bit_2<Output_type>(_reg0, _reg1);                                            \
-        int64_t _offset = (int64_t) ri * step_m + (int64_t) (ci + mma_ni * COLS_PER_THREAD) * STEP_N;                  \
-        fmha::stg(o_ptr_ + _offset + 4 * idx, _out);                                                                   \
-    }
+#ifdef UNIFIED_EPILOGUE_SCALE
+        constexpr bool Scale = false;
+#else
+        constexpr bool Scale = true;
+#endif
 #define STORE_COLUMNS()                                                                                                \
     {                                                                                                                  \
-        STORE_COLUMN(0) STORE_COLUMN(1)                                                                                \
+        /* we assume M = 1. some shortcuts. */                                                                         \
+        static_assert(M == 1);                                                                                         \
+        uint4 _src = {                                                                                                 \
+            .x = acc[0][mma_ni].reg(((ci + 0) * ROWS_PER_THREAD + ri) * 2),                                            \
+            .y = acc[0][mma_ni].reg(((ci + 1) * ROWS_PER_THREAD + ri) * 2),                                            \
+            .z = acc[0][mma_ni].reg(((ci + 0) * ROWS_PER_THREAD + ri) * 2 + 1),                                        \
+            .w = acc[0][mma_ni].reg(((ci + 1) * ROWS_PER_THREAD + ri) * 2 + 1),                                        \
+        };                                                                                                             \
+        uint2 _dst = Acc_packer<float, Output_type, Scale>::run(this, _src);                                           \
+        int64_t _offset = (int64_t) ri * step_m + (int64_t) (ci + mma_ni * COLS_PER_THREAD) * STEP_N;                  \
+        fmha::stg(o_ptr_ + _offset, _dst);                                                                             \
     }
 
 #pragma unroll
@@ -1303,6 +1190,8 @@ struct Gmem_tile_o_qgmma_fp32_16bits
 
     // The stride between rows for the QKV matrice.
     int64_t params_o_stride_in_bytes_;
+    // Scaling factor; this usually means QKV descale factor in actuality
+    uint32_t params_scale_bmm2_;
     // The pointer.
     char* o_ptr_;
     // The row loaded by this thread.

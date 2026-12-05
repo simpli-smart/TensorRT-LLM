@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "tensorrt_llm/batch_manager/kvCacheManager.h"
 #include "tensorrt_llm/executor/dataTransceiverState.h"
 #include "tensorrt_llm/executor/executor.h"
 #include "tensorrt_llm/executor/tensor.h"
@@ -36,6 +37,10 @@ struct SocketState;
 class Serialization
 {
 public:
+    // BlockKey (KV cache)
+    static size_t serializedSize(tensorrt_llm::batch_manager::kv_cache_manager::BlockKey const& key);
+    static void serialize(tensorrt_llm::batch_manager::kv_cache_manager::BlockKey const& key, std::ostream& os);
+    static tensorrt_llm::batch_manager::kv_cache_manager::BlockKey deserializeBlockKey(std::istream& is);
     // TimePoint
     [[nodiscard]] static RequestPerfMetrics::TimePoint deserializeTimePoint(std::istream& is);
     static void serialize(RequestPerfMetrics::TimePoint const& tp, std::ostream& os);
@@ -60,16 +65,6 @@ public:
     [[nodiscard]] static AdditionalModelOutput deserializeAdditionalModelOutput(std::istream& is);
     static void serialize(AdditionalModelOutput const& additionalModelOutput, std::ostream& os);
     [[nodiscard]] static size_t serializedSize(AdditionalModelOutput const& additionalModelOutput);
-
-    // ExternalDraftTokensConfig
-    [[nodiscard]] static ExternalDraftTokensConfig deserializeExternalDraftTokensConfig(std::istream& is);
-    static void serialize(ExternalDraftTokensConfig const& config, std::ostream& os);
-    [[nodiscard]] static size_t serializedSize(ExternalDraftTokensConfig const& config);
-
-    // PromptTuningConfig
-    [[nodiscard]] static PromptTuningConfig deserializePromptTuningConfig(std::istream& is);
-    static void serialize(PromptTuningConfig const& config, std::ostream& os);
-    [[nodiscard]] static size_t serializedSize(PromptTuningConfig const& config);
 
     // MultimodalInput
     [[nodiscard]] static MultimodalInput deserializeMultimodalInput(std::istream& is);
@@ -128,20 +123,10 @@ public:
     static void serialize(Tensor const& tensor, std::ostream& os);
     [[nodiscard]] static size_t serializedSize(Tensor const& tensor);
 
-    // SpeculativeDecodingFastLogitsInfo
-    [[nodiscard]] static SpeculativeDecodingFastLogitsInfo deserializeSpecDecFastLogitsInfo(std::istream& is);
-    static void serialize(SpeculativeDecodingFastLogitsInfo const& info, std::ostream& os);
-    [[nodiscard]] static size_t serializedSize(SpeculativeDecodingFastLogitsInfo const& info);
-
     // Result
     [[nodiscard]] static Result deserializeResult(std::istream& is);
     static void serialize(Result const& result, std::ostream& os);
     [[nodiscard]] static size_t serializedSize(Result const& result);
-
-    // AdditionalOutput
-    [[nodiscard]] static AdditionalOutput deserializeAdditionalOutput(std::istream& is);
-    static void serialize(AdditionalOutput const& additionalOutput, std::ostream& os);
-    [[nodiscard]] static size_t serializedSize(AdditionalOutput const& additionalOutput);
 
     // Response
     [[nodiscard]] static Response deserializeResponse(std::istream& is);
@@ -167,25 +152,10 @@ public:
     static void serialize(SchedulerConfig const& schedulerConfig, std::ostream& os);
     static size_t serializedSize(SchedulerConfig const& schedulerConfig);
 
-    // ExtendedRuntimePerfKnobConfig
-    static ExtendedRuntimePerfKnobConfig deserializeExtendedRuntimePerfKnobConfig(std::istream& is);
-    static void serialize(ExtendedRuntimePerfKnobConfig const& extendedRuntimePerfKnobConfig, std::ostream& os);
-    static size_t serializedSize(ExtendedRuntimePerfKnobConfig const& extendedRuntimePerfKnobConfig);
-
-    // ParallelConfig
-    static ParallelConfig deserializeParallelConfig(std::istream& is);
-    static void serialize(ParallelConfig const& parallelConfig, std::ostream& os);
-    static size_t serializedSize(ParallelConfig const& parallelConfig);
-
     // PeftCacheConfig
     static PeftCacheConfig deserializePeftCacheConfig(std::istream& is);
     static void serialize(PeftCacheConfig const& peftCacheConfig, std::ostream& os);
     static size_t serializedSize(PeftCacheConfig const& peftCacheConfig);
-
-    // OrchestratorConfig
-    static OrchestratorConfig deserializeOrchestratorConfig(std::istream& is);
-    static void serialize(OrchestratorConfig const& orchestratorConfig, std::ostream& os);
-    static size_t serializedSize(OrchestratorConfig const& orchestratorConfig);
 
     // DecodingMode
     static DecodingMode deserializeDecodingMode(std::istream& is);
@@ -196,16 +166,6 @@ public:
     static LookaheadDecodingConfig deserializeLookaheadDecodingConfig(std::istream& is);
     static void serialize(LookaheadDecodingConfig const& lookaheadDecodingConfig, std::ostream& os);
     static size_t serializedSize(LookaheadDecodingConfig const& lookaheadDecodingConfig);
-
-    // EagleConfig
-    static EagleConfig deserializeEagleConfig(std::istream& is);
-    static void serialize(EagleConfig const& eagleConfig, std::ostream& os);
-    static size_t serializedSize(EagleConfig const& eagleConfig);
-
-    // SpeculativeDecodingConfig
-    static SpeculativeDecodingConfig deserializeSpeculativeDecodingConfig(std::istream& is);
-    static void serialize(SpeculativeDecodingConfig const& specDecConfig, std::ostream& os);
-    static size_t serializedSize(SpeculativeDecodingConfig const& specDecConfig);
 
     // GuidedDecodingConfig
     static GuidedDecodingConfig deserializeGuidedDecodingConfig(std::istream& is);
@@ -233,20 +193,10 @@ public:
     static void serialize(DecodingConfig const& decodingConfig, std::ostream& os);
     static size_t serializedSize(DecodingConfig const& decodingConfig);
 
-    // DebugConfig
-    static DebugConfig deserializeDebugConfig(std::istream& is);
-    static void serialize(DebugConfig const& debugConfig, std::ostream& os);
-    static size_t serializedSize(DebugConfig const& debugConfig);
-
     // CacheTransceiverConfig
     static CacheTransceiverConfig deserializeCacheTransceiverConfig(std::istream& is);
     static void serialize(CacheTransceiverConfig const& cacheTransceiverConfig, std::ostream& os);
     static size_t serializedSize(CacheTransceiverConfig const& cacheTransceiverConfig);
-
-    // ExecutorConfig
-    static ExecutorConfig deserializeExecutorConfig(std::istream& is);
-    static void serialize(ExecutorConfig const& executorConfig, std::ostream& os);
-    static size_t serializedSize(ExecutorConfig const& executorConfig);
 
     // KvCacheStats
     static KvCacheStats deserializeKvCacheStats(std::istream& is);
@@ -301,6 +251,58 @@ public:
     [[nodiscard]] static std::vector<char> serialize(std::vector<RequestStatsPerIteration> const& requestStatsVec);
     [[nodiscard]] static std::vector<RequestStatsPerIteration> deserializeRequestStatsPerIterationVec(
         std::vector<char>& buffer);
+
+    // KVCacheEvent deque
+    [[nodiscard]] static std::vector<char> serialize(std::deque<KVCacheEvent> const& kvCacheEvents);
+    [[nodiscard]] static std::deque<KVCacheEvent> deserializeKVCacheEvents(std::vector<char>& buffer);
+
+    // KVCacheEvent
+    [[nodiscard]] static size_t serializedSize(KVCacheEvent const& event);
+    static void serialize(KVCacheEvent const& event, std::ostream& os);
+    [[nodiscard]] static KVCacheEvent deserializeKVCacheEvent(std::istream& is);
+
+    // KVCacheCreatedData
+    [[nodiscard]] static size_t serializedSize(KVCacheCreatedData const& data);
+    static void serialize(KVCacheCreatedData const& data, std::ostream& os);
+    [[nodiscard]] static KVCacheCreatedData deserializeKVCacheCreatedData(std::istream& is);
+
+    // KVCacheStoredData
+    [[nodiscard]] static size_t serializedSize(KVCacheStoredData const& data);
+    static void serialize(KVCacheStoredData const& data, std::ostream& os);
+    [[nodiscard]] static KVCacheStoredData deserializeKVCacheStoredData(std::istream& is);
+
+    // KVCacheStoredBlockData
+    [[nodiscard]] static size_t serializedSize(KVCacheStoredBlockData const& data);
+    static void serialize(KVCacheStoredBlockData const& data, std::ostream& os);
+    [[nodiscard]] static KVCacheStoredBlockData deserializeKVCacheStoredBlockData(std::istream& is);
+
+    // KVCacheRemovedData
+    [[nodiscard]] static size_t serializedSize(KVCacheRemovedData const& data);
+    static void serialize(KVCacheRemovedData const& data, std::ostream& os);
+    [[nodiscard]] static KVCacheRemovedData deserializeKVCacheRemovedData(std::istream& is);
+
+    // KVCacheEventDiff
+    template <typename T>
+    [[nodiscard]] static size_t serializedSize(KVCacheEventDiff<T> const& data);
+    template <typename T>
+    static void serialize(KVCacheEventDiff<T> const& data, std::ostream& os);
+    template <typename T>
+    [[nodiscard]] static KVCacheEventDiff<T> deserializeKVCacheEventDiff(std::istream& is);
+
+    // KVCacheUpdateData
+    [[nodiscard]] static size_t serializedSize(KVCacheUpdatedData const& data);
+    static void serialize(KVCacheUpdatedData const& data, std::ostream& os);
+    [[nodiscard]] static KVCacheUpdatedData deserializeKVCacheUpdatedData(std::istream& is);
+
+    // MmKey
+    [[nodiscard]] static size_t serializedSize(MmKey const& key);
+    static void serialize(MmKey const& key, std::ostream& os);
+    [[nodiscard]] static MmKey deserializeMmKey(std::istream& is);
+
+    // UniqueToken
+    [[nodiscard]] static size_t serializedSize(tensorrt_llm::runtime::UniqueToken const& token);
+    static void serialize(tensorrt_llm::runtime::UniqueToken const& token, std::ostream& os);
+    [[nodiscard]] static tensorrt_llm::runtime::UniqueToken deserializeUniqueToken(std::istream& is);
 
     // String
     static std::string deserializeString(std::istream& is);

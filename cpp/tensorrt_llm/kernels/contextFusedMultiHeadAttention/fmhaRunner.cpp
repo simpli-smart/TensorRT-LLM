@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,6 +15,7 @@
  */
 
 #include "fmhaRunner.h"
+#include "tensorrt_llm/common/config.h"
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/mathUtils.h"
 #include <cassert>
@@ -28,8 +29,8 @@
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-namespace tensorrt_llm
-{
+TRTLLM_NAMESPACE_BEGIN
+
 namespace kernels
 {
 
@@ -83,12 +84,20 @@ static inline void set_alpha(uint32_t& alpha, float norm, Data_type dtype)
 FusedMHARunnerV2::FusedMHARunnerV2(MHARunnerFixedParams fixedParams)
     : mFixedParams(fixedParams)
 {
-    TLLM_CHECK_WITH_INFO((mSM == kSM_80 || mSM == kSM_86 || mSM == kSM_89 || mSM == kSM_90 || mSM == kSM_100
-                             || mSM == kSM_120 || mSM == kSM_121),
+    TLLM_CHECK_WITH_INFO((mSM == kSM_80 || mSM == kSM_86 || mSM == kSM_89 || mSM == kSM_90
+                             || tensorrt_llm::common::isSM100Family(mSM) || tensorrt_llm::common::isSM120Family(mSM)),
         "Unsupported architecture");
-    TLLM_CHECK_WITH_INFO((mFixedParams.dataType == DATA_TYPE_FP16 || mFixedParams.dataType == DATA_TYPE_BF16
-                             || mFixedParams.dataType == DATA_TYPE_E4M3),
+    TLLM_CHECK_WITH_INFO(
+        (mFixedParams.dataType == DATA_TYPE_FP16 || mFixedParams.dataType == DATA_TYPE_BF16 || isFp8Selected()),
         "Unsupported data type");
+    if (tensorrt_llm::common::isSM100Family(mSM))
+    {
+        mSM = kSM_100;
+    }
+    else if (tensorrt_llm::common::isSM120Family(mSM))
+    {
+        mSM = kSM_120;
+    }
     xmmaKernel = getXMMAKernelsV2(mFixedParams.dataType, mFixedParams.dataTypeOut, mSM);
 
     if (mFixedParams.headSizeV == 0)
@@ -137,8 +146,9 @@ void FusedMHARunnerV2::setupKernelParams(MHARunnerParams runnerParams)
     // Are the input sequences padded ?
     mKernelParams.is_s_padded = mFixedParams.isSPadded;
 
+    // [total_q, h, 2] (max/sum)
     mKernelParams.softmax_stats_ptr = runnerParams.softmaxStatsPtr;
-    mKernelParams.softmax_stats_stride_in_bytes = sizeof(float) * mFixedParams.numQHeads;
+    mKernelParams.softmax_stats_stride_in_bytes = sizeof(float) * 2 * mFixedParams.numQHeads;
 
     if (mFixedParams.attentionInputLayout == AttentionInputLayout::PACKED_QKV)
     {
@@ -177,6 +187,34 @@ void FusedMHARunnerV2::setupKernelParams(MHARunnerParams runnerParams)
             // For DeepSeek MLA, which is the only case where d != dv, V is padded to the sizeof K.
             // Thus, v_stride_in_bytes always equals to k_stride_in_bytes so far.
             mKernelParams.v_stride_in_bytes = mKernelParams.k_stride_in_bytes;
+        }
+        else if (mFixedParams.attentionInputLayout == AttentionInputLayout::SEPARATE_Q_K_V)
+        {
+            // Separate QKV input layout, [total_kv_seqlen, H_KV, D] + [total_kv_seqlen, H_KV, DV]
+            TLLM_CHECK_WITH_INFO(runnerParams.kPtr != nullptr && runnerParams.vPtr != nullptr,
+                "SEPARATE_Q_K_V requires valid K and V pointers.");
+            mKernelParams.k_ptr = runnerParams.kPtr;
+            mKernelParams.v_ptr = runnerParams.vPtr;
+            // Tensor K is contiguous.
+            mKernelParams.k_stride_in_bytes
+                = get_size_in_bytes(mFixedParams.numKvHeads * mFixedParams.headSize, mFixedParams.dataType);
+            if (runnerParams.vStrideInBytes > 0)
+            {
+                mKernelParams.v_stride_in_bytes = runnerParams.vStrideInBytes;
+            }
+            else if (mFixedParams.headSizeQkNope > 0 && mFixedParams.dataType != DATA_TYPE_E4M3)
+            {
+                // MLA without an explicit stride uses the packed V token stride.
+                mKernelParams.v_stride_in_bytes = get_size_in_bytes(
+                    mFixedParams.numKvHeads * (mFixedParams.headSizeQkNope + mFixedParams.headSizeV),
+                    mFixedParams.dataType);
+            }
+            else
+            {
+                // Tensor V is contiguous for other cases.
+                mKernelParams.v_stride_in_bytes
+                    = get_size_in_bytes(mFixedParams.numKvHeads * mFixedParams.headSizeV, mFixedParams.dataType);
+            }
         }
     }
 
@@ -238,6 +276,7 @@ void FusedMHARunnerV2::setupKernelParams(MHARunnerParams runnerParams)
         mKernelParams.packed_mask_ptr = runnerParams.packedMaskPtr;
         mKernelParams.cu_mask_rows = reinterpret_cast<int const*>(runnerParams.cuMaskRowsPtr);
     }
+    mKernelParams.attention_sinks_ptr = runnerParams.attentionSinksPtr;
     mKernelParams.cu_q_seqlens = reinterpret_cast<int const*>(runnerParams.cuQSeqLenPtr);
     mKernelParams.tile_id_counter_ptr = reinterpret_cast<uint32_t*>(runnerParams.tileCounterPtr);
     // TRT doesn't support host scales. Use device scales instead.
@@ -245,7 +284,7 @@ void FusedMHARunnerV2::setupKernelParams(MHARunnerParams runnerParams)
     // 2 scales prepared for scaleBmm1 in the device memory: float scale, float (scale with log2e).
     int64_t scaleBmm1PtrOffset = (mLaunchParams.useBase2ExpTrick ? kIdxScaleSoftmaxLog2Ptr : kIdxScaleSoftmaxPtr);
     // Only fp8 kernels need to load scales from the device memory.
-    if (mFixedParams.dataType == DATA_TYPE_E4M3)
+    if (isFp8Selected())
     {
         mKernelParams.scale_bmm1_d = reinterpret_cast<uint32_t const*>(runnerParams.scaleBmm1Ptr + scaleBmm1PtrOffset);
         mKernelParams.scale_bmm2_d = reinterpret_cast<uint32_t const*>(runnerParams.scaleBmm2Ptr);
@@ -258,6 +297,13 @@ void FusedMHARunnerV2::setupKernelParams(MHARunnerParams runnerParams)
     mKernelParams.sage.q.max_nblock = runnerParams.qMaxNBlock;
     mKernelParams.sage.k.max_nblock = runnerParams.kMaxNBlock;
     mKernelParams.sage.v.max_nblock = runnerParams.vMaxNBlock;
+
+    // for skip-softmax attention
+    mKernelParams.skip_softmax_threshold_scale_factor = runnerParams.skipSoftmaxThresholdScaleFactor;
+#ifdef SKIP_SOFTMAX_STAT
+    mKernelParams.skip_softmax_total_blocks = runnerParams.skipSoftmaxTotalBlocks;
+    mKernelParams.skip_softmax_skipped_blocks = runnerParams.skipSoftmaxSkippedBlocks;
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -282,7 +328,7 @@ void FusedMHARunnerV2::setupLaunchParams(MHARunnerParams runnerParams)
     mLaunchParams.enableAttnLogitSoftcapping = mFixedParams.attnLogitSoftcappingScale != 0.f;
     // BF16 FMHA only accumulates on FP32.
     // E4M3 FMHA only supports fp32 accumulation currently.
-    mLaunchParams.force_fp32_acc = mFixedParams.dataType == DATA_TYPE_BF16 || mFixedParams.dataType == DATA_TYPE_E4M3
+    mLaunchParams.force_fp32_acc = mFixedParams.dataType == DATA_TYPE_BF16 || isFp8Selected()
         || mFixedParams.forceFp32Acc || runnerParams.forceFp32Acc;
     // The attention mask type.
     mLaunchParams.attention_mask_type = mFixedParams.attentionMaskType;
@@ -294,6 +340,11 @@ void FusedMHARunnerV2::setupLaunchParams(MHARunnerParams runnerParams)
         = mFixedParams.isSPadded ? runnerParams.b * runnerParams.qSeqLen : runnerParams.totalQSeqLen;
     mLaunchParams.total_kv_seqlen
         = mFixedParams.isSPadded ? runnerParams.b * runnerParams.kvSeqLen : runnerParams.totalKvSeqLen;
+    // Workaround for nvbug 5412456: total_kv_seqlen fallbacks to total_q_seqlen if it's zero.
+    if (mLaunchParams.total_kv_seqlen == 0)
+    {
+        mLaunchParams.total_kv_seqlen = mLaunchParams.total_q_seqlen;
+    }
 
     TLLM_CHECK_WITH_INFO(mFixedParams.headSize > 0, "Head size should be greater than 0.");
     // Pad head size to next power of 2.
@@ -313,8 +364,8 @@ void FusedMHARunnerV2::setupLaunchParams(MHARunnerParams runnerParams)
     bool const isSm8x = (mSM == kSM_86 || mSM == kSM_89);
     bool const isSm80 = (mSM == kSM_80);
     bool const isSm89 = (mSM == kSM_89);
-    bool const isSm100 = (mSM == kSM_100);
-    bool const isSm120f = (mSM == kSM_120 || mSM == kSM_121);
+    bool const isSm100f = tensorrt_llm::common::isSM100Family(mSM);
+    bool const isSm120f = tensorrt_llm::common::isSM120Family(mSM);
 
     // Sliding_or_chunked_causal mask.
     if ((runnerParams.kvSeqLen > runnerParams.slidingWindowSize
@@ -338,7 +389,7 @@ void FusedMHARunnerV2::setupLaunchParams(MHARunnerParams runnerParams)
     // Only warp-specialized FMHA kernels support FP8 on Hopper.
     // Separate Q + KV input layout: enable warp-specialization kernels when s > 512, otherwise use ampere-style flash
     // attention kernels.
-    if (isSm90 && (mFixedParams.dataType == DATA_TYPE_E4M3 || (separateQKvInput && runnerParams.kvSeqLen > 512)))
+    if (isSm90 && (isFp8Selected() || (separateQKvInput && runnerParams.kvSeqLen > 512)))
     {
         mLaunchParams.flash_attention = true;
         mLaunchParams.force_unroll = true;
@@ -347,25 +398,16 @@ void FusedMHARunnerV2::setupLaunchParams(MHARunnerParams runnerParams)
     {
         TLLM_CHECK_WITH_INFO(false, "Unsupported architecture");
     }
-    // Hopper: fallback to original fmha_v2 when head_size <= 64 and seq_len <= 256
-    // Only supports packed_qkv input + padding/causal mask.
-    else if (isSm90 && !separateQKvInput && paddingOrCausalMask
-        && (mFixedParams.headSize == 32 || mFixedParams.headSize == 64) && runnerParams.qSeqLen <= 256
-        && !common::getEnvForceDeterministicAttention())
-    {
-        mLaunchParams.flash_attention = false;
-        // get max sequence length for non-flash-attention.
-        // this doesn't support different q and kv sequence lengths.
-        mLaunchParams.kernel_s = getSFromMaxSeqLen(runnerParams.qSeqLen);
-    }
     else
-    { // always use flash attention kernels for Ampere/Ada
+    {
+        // Non-flash-attention style original fmha_v2 kernel support has been removed
+        // always use flash attention kernels
         mLaunchParams.flash_attention = true;
         // flash attention kernles s = 0 (support any seq length)
         mLaunchParams.kernel_s = 0;
         mLaunchParams.force_unroll = true;
         // enable tiled kernels on Ampere/Ada
-        if ((isSm89 || isSm120f) && mFixedParams.dataType == DATA_TYPE_E4M3)
+        if (isSm89 && mFixedParams.dataType == DATA_TYPE_E4M3)
         {
             // so far Ada QMMA only supports non-tiled kernels.
             mLaunchParams.granular_tiling = false;
@@ -382,7 +424,7 @@ void FusedMHARunnerV2::setupLaunchParams(MHARunnerParams runnerParams)
             // flash attention tiled kernel is faster on Ada and Ampere derivatives when head_size>=256
             mLaunchParams.granular_tiling = false;
         }
-        else if (isSm80 || isSm8x || isSm100 || isSm120f)
+        else if (isSm80 || isSm8x || isSm100f || isSm120f)
         {
             // otherwise, choose tiled kernel for Ampere/Ada/Gb20x
             mLaunchParams.granular_tiling = true;
@@ -419,14 +461,13 @@ void FusedMHARunnerV2::setupLaunchParams(MHARunnerParams runnerParams)
         mLaunchParams.force_unroll = true;
         mLaunchParams.kernel_s = 0;
 
-        // Now we have SM90 FP8 generation and BF16 context MLA kernels
+        // Now we have SM90 context and FP8 generation MLA kernels
+        bool isHopperContextMLA = isSm90 && mFixedParams.headSizeV == 128;
         bool isHopperFP8GenerationMLA
             = isSm90 && mFixedParams.dataType == DATA_TYPE_E4M3 && mFixedParams.headSizeV == 512;
-        bool isHopperBF16ContextMLA
-            = isSm90 && mFixedParams.dataType == DATA_TYPE_BF16 && mFixedParams.headSizeV == 128;
 
         // These treatments are only for other MLA cases
-        if (!isHopperFP8GenerationMLA && !isHopperBF16ContextMLA)
+        if (!isHopperContextMLA && !isHopperFP8GenerationMLA)
         {
             mLaunchParams.granular_tiling = true;
             // Even on SM90, we use ampere-style kernel, will be optimized later
@@ -453,10 +494,26 @@ void FusedMHARunnerV2::setupLaunchParams(MHARunnerParams runnerParams)
     }
     else
     {
+        bool isHopperContextMLA = (mFixedParams.headSize == mFixedParams.headSizeV + 64) && isSm90
+            && (mFixedParams.dataType == DATA_TYPE_BF16 || mFixedParams.dataType == DATA_TYPE_E4M3)
+            && mFixedParams.headSizeV == 128;
         mLaunchParams.supportReturnSoftmaxStats = (runnerParams.softmaxStatsPtr != nullptr
             && mLaunchParams.flash_attention && mLaunchParams.warp_specialization
-            && mLaunchParams.attention_input_layout == AttentionInputLayout::Q_CONTIGUOUS_KV);
+            && ((!isHopperContextMLA && mLaunchParams.attention_input_layout == AttentionInputLayout::Q_CONTIGUOUS_KV)
+                || (isHopperContextMLA
+                    && (mLaunchParams.attention_input_layout == AttentionInputLayout::SEPARATE_Q_K_V))));
     }
+
+    // Skip-softmax is driven by the threshold alone -- there is no separate enable
+    // flag. It is realized by two kernels: the Hopper warp-specialized FMHA, which
+    // is selected through the enableSkipSoftmax cubin-hash bit, and the sm_120 /
+    // sm_121 warp-specialized context FMHA, which reads the threshold directly and
+    // therefore does not need the cubin-hash bit (enableSkipSoftmax stays false
+    // there -- see fused_multihead_attention_v2.cpp). If no skip-capable kernel
+    // matches the config, skipping is simply not enabled and the request runs full
+    // softmax.
+    mLaunchParams.enableSkipSoftmax = runnerParams.skipSoftmaxThresholdScaleFactor > 0 && isSm90
+        && mLaunchParams.warp_specialization && mLaunchParams.flash_attention;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -608,6 +665,12 @@ void FusedMHARunnerV2::setTmaDescriptors(MHARunnerParams runnerParams)
             k_ptr = reinterpret_cast<char const*>(mKernelParams.kv_ptr);
             v_ptr = k_ptr + h_kv * d_in_bytes;
         }
+        else if (layout == AttentionInputLayout::SEPARATE_Q_K_V)
+        {
+            // Layout: [total_kv_seqlen, H_KV, D] + [total_kv_seqlen, H_KV, DV]
+            k_ptr = reinterpret_cast<char const*>(mKernelParams.k_ptr);
+            v_ptr = reinterpret_cast<char const*>(mKernelParams.v_ptr);
+        }
 
         Multiple_tma_descriptor<3> kv_tma_descriptor;
         // K
@@ -634,21 +697,6 @@ void FusedMHARunnerV2::run(MHARunnerParams runnerParams)
     {
         setTmaDescriptors(runnerParams);
     }
-    // Check if the sliding window size is valid or not.
-    if (mFixedParams.attentionInputLayout == AttentionInputLayout::Q_PAGED_KV
-        && mLaunchParams.attention_mask_type == ContextAttentionMaskType::SLIDING_OR_CHUNKED_CAUSAL)
-    {
-        uint32_t q_step = 0, kv_step = 0;
-        xmmaKernel->getStepSize(q_step, kv_step, mKernelParams, mLaunchParams);
-        // The sliding window size needs to be multiple of kv_step, so that the paged context fmha can read the cyclic
-        // kv cache correctly.
-        if (runnerParams.kvSeqLen > runnerParams.slidingWindowSize)
-        {
-            TLLM_CHECK_WITH_INFO(mKernelParams.sliding_window_size % kv_step == 0,
-                "The sliding window size doesn't work with paged context fmha kv_step_size = %d.", kv_step);
-        }
-    }
-
     // Select the kernel and run it.
     xmmaKernel->run(mKernelParams, mLaunchParams, runnerParams.stream);
 }
@@ -711,4 +759,5 @@ bool FusedMHARunnerV2::isFmhaSupported()
 }
 
 } // namespace kernels
-} // namespace tensorrt_llm
+
+TRTLLM_NAMESPACE_END

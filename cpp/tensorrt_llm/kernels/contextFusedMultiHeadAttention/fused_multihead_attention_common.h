@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,15 +16,16 @@
 
 #pragma once
 
+#include "tensorrt_llm/common/config.h"
 #include "tensorrt_llm/kernels/kvCacheUtils.h"
+#include "tensorrt_llm/kernels/multiHeadAttentionCommon.h"
+#include "tensorrt_llm/kernels/sparseAttentionKernels.h"
 #include "tmaDescriptor.h"
 #include <limits.h>
 #include <stdint.h>
 
-#include "tensorrt_llm/kernels/multiHeadAttentionCommon.h"
+TRTLLM_NAMESPACE_BEGIN
 
-namespace tensorrt_llm
-{
 namespace kernels
 {
 
@@ -68,8 +69,12 @@ enum class ContextAttentionMaskType
     CAUSAL,
     // Causal mask + attend to the specific sliding window or chunk.
     SLIDING_OR_CHUNKED_CAUSAL,
+    // Bidirectional sliding window attention.
+    BIDIRECTIONAL_SLIDING_WINDOW,
     // The custom mask input.
-    CUSTOM_MASK
+    CUSTOM_MASK,
+    // Per-query inclusive left and right KV-token bounds.
+    VARIABLE_WINDOW
 };
 
 enum class AttentionInputLayout
@@ -81,7 +86,10 @@ enum class AttentionInputLayout
     // Q has contiguous [B, S, H, D] layout, while paged KV has [B, 2, Max_blocks_per_seq] layout
     // that contains paged block indices. The indices indicate the block offset to the pool ptr in
     // global memory
-    Q_PAGED_KV
+    Q_PAGED_KV,
+    // Q has contiguous [B, S, H, D] layout, while K has contiguous [B, S, H_kv, D] layout, and V has
+    // contiguous [B, S, H_kv, D_v] layout. Only used for context MLA now.
+    SEPARATE_Q_K_V,
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -115,6 +123,8 @@ struct MHARunnerFixedParams
     int headSize;
     // The head size of V.
     int headSizeV = 0;
+    // The head size of Q/K non-RoPE part, only used for MLA now.
+    int headSizeQkNope = 0;
     // The scaling applied to bmm1_scale.
     float qScaling;
     // The attention logit softcapping scale.
@@ -129,12 +139,20 @@ struct MHARunnerFixedParams
     int tpSize = 1;
     // The tensor parallel rank (alibi).
     int tpRank = 0;
-    // q tensor quant block size in sage attention
+    // q tensor quant block size in sage attention, in tokens per scale. 0 disables sage attention.
     int sageBlockSizeQ = 0;
-    // k tensor quant block size in sage attention
+    // k tensor quant block size in sage attention, in tokens per scale.
     int sageBlockSizeK = 0;
-    // v tensor quant block size in sage attention
+    // v tensor quant block size in sage attention, in channels per scale.
     int sageBlockSizeV = 0;
+    // Use sparse MLA ?
+    bool useSparseMLA = false;
+    // Use spcompress (context phase, SM107 only) ?
+    bool useSpcompress = false;
+    // Use sparse attention in trtllm-gen ?
+    bool useTllmGenSparseAttention = false;
+    // Fuse DSv4 inverse RoPE and FP8 output quantization in trtllm-gen.
+    bool fusesDsv4InvRopeFp8Quant = false;
 
     // Convert to string for debug.
     std::string convertToStrOutput()
@@ -157,6 +175,7 @@ struct MHARunnerFixedParams
         case ContextAttentionMaskType::CAUSAL: output += "causal"; break;
         case ContextAttentionMaskType::SLIDING_OR_CHUNKED_CAUSAL: output += "sliding_or_chunked_causal"; break;
         case ContextAttentionMaskType::CUSTOM_MASK: output += "custom_mask"; break;
+        case ContextAttentionMaskType::VARIABLE_WINDOW: output += "variable_window"; break;
         default: output += std::to_string(static_cast<int>(attentionMaskType)) + " (unknown)"; break;
         }
 
@@ -166,6 +185,7 @@ struct MHARunnerFixedParams
         case AttentionInputLayout::PACKED_QKV: output += "packed_qkv"; break;
         case AttentionInputLayout::Q_CONTIGUOUS_KV: output += "q_contiguous_kv"; break;
         case AttentionInputLayout::Q_PAGED_KV: output += "q_paged_kv"; break;
+        case AttentionInputLayout::SEPARATE_Q_K_V: output += "separate_q_k_v"; break;
         default: output += std::to_string(static_cast<int>(attentionInputLayout)) + " (unknown)"; break;
         }
 
@@ -184,6 +204,10 @@ struct MHARunnerFixedParams
         output += ", sageBlockSizeQ = " + std::to_string(sageBlockSizeQ);
         output += ", sageBlockSizeK = " + std::to_string(sageBlockSizeK);
         output += ", sageBlockSizeV = " + std::to_string(sageBlockSizeV);
+        output += ", useSparseMLA = " + std::string(useSparseMLA ? "true" : "false");
+        output += ", useSpcompress = " + std::string(useSpcompress ? "true" : "false");
+        output += ", useTllmGenSparseAttention = " + std::string(useTllmGenSparseAttention ? "true" : "false");
+        output += ", fusesDsv4InvRopeFp8Quant = " + std::string(fusesDsv4InvRopeFp8Quant ? "true" : "false");
 
         return output;
     }
@@ -247,6 +271,11 @@ struct MHARunnerParams
     int totalQSeqLen;
     // The total number of KV sequence lengths in the batch.
     int totalKvSeqLen;
+    // Optional TRTLLM-Gen FMHA JIT warmup shape.
+    bool trtllmGenJITWarmup = false;
+    int32_t trtllmGenJITWarmupMaxNumRequests = 0;
+    int32_t trtllmGenJITWarmupMaxSeqLenQ = 0;
+    int32_t trtllmGenJITWarmupMaxSeqLenKv = 0;
 
     // Buffers.
     // The packed QKV buffer ptr.
@@ -255,14 +284,37 @@ struct MHARunnerParams
     void const* qPtr;
     // The contiguous Kv buffer ptr;
     void const* kvPtr;
+    // The K buffer ptr (for separate K input).
+    void const* kPtr;
+    // The V buffer ptr (for separate V input).
+    void const* vPtr;
+    // Physical V token stride for separate Q, K, V input; zero derives it from the layout.
+    int64_t vStrideInBytes = 0;
     // The paged kv cache array.
     KVBlockArray pagedKvCache;
+    // The paged kv cache array for scaling factor.
+    KVBlockArray pagedKvSfCache;
     // The output buffer ptr.
     void* outputPtr;
-    // The output scaling factor buffer ptr. (only used for FP4 output)
+    // The output scaling factor buffer ptr. Used by FP4 output and DSv4 fused epilogue.
     void* outputSfPtr;
+
+    struct Dsv4EpilogueFusionParams
+    {
+        // Enable DSv4 inverse-RoPE + FP8 quant epilogue fusion.
+        bool enabled = false;
+        // The cos/sin cache used by the fused inverse-RoPE epilogue.
+        float const* cosSinCache = nullptr;
+        // The physical token stride of the FP32 output scale tensor.
+        int32_t scaleBufM = 0;
+    };
+
+    // DSv4 fused inverse-RoPE + FP8 quant epilogue parameters.
+    Dsv4EpilogueFusionParams dsv4EpilogueFusion;
     // The softmax_status ptr for RingAttention.
     void* softmaxStatsPtr;
+    // The attention sinks ptr.
+    float const* attentionSinksPtr;
     // The packed mask ptr.
     void const* packedMaskPtr;
     // The cumulative Q sequence lengths.
@@ -273,8 +325,16 @@ struct MHARunnerParams
     void const* cuKvSeqLenPtr;
     // The cumulative packed mask rows.
     void const* cuMaskRowsPtr;
+    // Per-query inclusive left and right KV-token bounds.
+    int32_t const* variableWindowTokenStartsPtr = nullptr;
+    int32_t const* variableWindowTokenEndsPtr = nullptr;
     // The dynamic scheduler tile counter.
     void* tileCounterPtr;
+    // Scratch buffer (partialO + partialStats) for MultiCtasKv mode in trtllm-gen generation-style kernels.
+    // Only required when the sparse context path selects a GmemReduction cubin; nullptr otherwise.
+    void* multiCtasKvScratchPtr = nullptr;
+    // Per-CTA counter buffer for MultiCtasKv mode synchronization; sized as sizeof(int32_t) * SM count.
+    int32_t* multiCtasKvCounterPtr = nullptr;
     // The bmm1 scale device ptr (only used by fp8 kernels).
     float const* scaleBmm1Ptr;
     // The bmm2 scale device ptr (only used by fp8 kernels).
@@ -289,10 +349,22 @@ struct MHARunnerParams
     float* qScalePtr;
     float* kScalePtr;
     float* vScalePtr;
-    // q, k, v block size in sageattention
+    // number of scales per head for q, k, v in sageattention
     int qMaxNBlock;
     int kMaxNBlock;
     int vMaxNBlock;
+    // sparse attention parameters
+    SparseAttentionParams sparse_params;
+
+    // Skip-softmax attention parameters
+    float skipSoftmaxThresholdScaleFactor = 0;
+    // Skip correction when the row-max increase is within this base-2 threshold.
+    float skipCorrectionThreshold = 0;
+#ifdef SKIP_SOFTMAX_STAT
+    // Statistics of skip-softmax, pointers of device memory for output
+    uint32_t* skipSoftmaxTotalBlocks;
+    uint32_t* skipSoftmaxSkippedBlocks;
+#endif
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -352,6 +424,8 @@ struct Fused_multihead_attention_params_v2
     KVBlockArrayForContextFMHA paged_kv_cache;
     // The mask to implement drop-out.
     void const* packed_mask_ptr;
+    // The attention sinks.
+    float const* attention_sinks_ptr;
     // The O matrix (output).
     void* o_ptr;
     // The Softmax stats vector of layout [2, B, S, H], including softmax_sum and softmax_max
@@ -425,17 +499,41 @@ struct Fused_multihead_attention_params_v2
     // is input/output padded
     bool is_s_padded = false;
 
-    // SageAttention parameters
+    // SageAttention parameters. This is the reference description of the scale layout; the
+    // quantizer that produces these buffers lives in common/sageQuant.cu.
+    //
+    // Q and K are quantized to INT8 along the sequence axis and their scales are amax/127; V is
+    // quantized to e4m3 along the channel axis, one scale per channel, with the amax taken over
+    // every token of every sequence.
+    //
+    // How Q and K tokens are grouped into scales depends on the GPU. SM100 groups a run of
+    // sage_block_size consecutive tokens. SM90 groups the tokens a single thread owns -- 2 query
+    // rows and 16 keys, both strided -- and stores the scales swizzled so that a thread's scales
+    // are contiguous, so a q/k scale buffer is not a plain per-token-block array.
+    //
+    // The q/k buffers have no batch dimension. A sequence's scales start at a base derived from
+    // its cu_seqlens entry, so the buffer can be sized from the batch size and the total token
+    // count alone, without knowing the longest sequence. Each sequence reserves a spare tile,
+    // because a partial final tile is still indexed in full.
     struct SageAttention
     {
         struct Scales
         {
-            // ceil(max_seqlen / block_size)
+            // number of scales per head, i.e. the stride between heads. Unused for v.
             int max_nblock;
-            // The scale of each block, layout: (B, H, max_nblock)
+            // the scales, layout: (H, max_nblock) for q and k, (H_kv, D) for v
             float* scales;
         } q, k, v;
     } sage;
+
+    // Skip softmax when exp(local_max - global_max) < skip_softmax_threshold_scale_factor / seqlen.
+    // A positive value means skip-softmax is enabled.
+    float skip_softmax_threshold_scale_factor = 0;
+#ifdef SKIP_SOFTMAX_STAT
+    // Statistics of skip-softmax, pointers of device memory for output
+    uint32_t* skip_softmax_total_blocks;
+    uint32_t* skip_softmax_skipped_blocks;
+#endif
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -494,7 +592,10 @@ struct Launch_params
     int sage_block_size_v = 0;
     // if we use a kernel that supports returning softmax statistics
     bool supportReturnSoftmaxStats;
+    // enable skip softmax attention feature
+    bool enableSkipSoftmax = false;
 };
 
 } // namespace kernels
-} // namespace tensorrt_llm
+
+TRTLLM_NAMESPACE_END

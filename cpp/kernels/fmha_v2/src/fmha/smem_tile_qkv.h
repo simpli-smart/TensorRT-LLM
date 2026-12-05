@@ -1,13 +1,18 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2011-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: NVIDIA TensorRT Source Code License Agreement
+ * SPDX-FileCopyrightText: Copyright (c) 2011-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
  *
- * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
- * property and proprietary rights in and to this material, related
- * documentation and any modifications thereto. Any use, reproduction,
- * disclosure or distribution of this material and related documentation
- * without an express license agreement from NVIDIA CORPORATION or
- * its affiliates is strictly prohibited.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
 
 #pragma once
@@ -54,15 +59,9 @@ struct Smem_tile_qkv_interleaved : public fmha::Smem_tile_without_skews<Cta_tile
     // The fragment.
 
     // The size of a single LDS in bytes.
-    enum
-    {
-        BYTES_PER_LDS = 16
-    };
+    static constexpr int BYTES_PER_LDS = 16;
 
-    enum
-    {
-        ROWS_PER_WARP = Cta_tile::THREADS_PER_WARP / Base::THREADS_PER_ROW
-    };
+    static constexpr int ROWS_PER_WARP = Cta_tile::THREADS_PER_WARP / Base::THREADS_PER_ROW;
 
     using Fragment_a = fmha::Fragment_a<Traits_, fmha::Row>;
     using Fragment_b = fmha::Fragment_b<Traits_, fmha::Col>;
@@ -91,10 +90,7 @@ struct Smem_tile_qk_interleaved_a_base : public Smem_tile_qkv_interleaved<Cta_ti
 
     static_assert(Base::THREADS_PER_ROW == 128 / 16, "");
 
-    enum
-    {
-        SMEM_ROWS_PER_WARP = Base::ROWS_PER_WARP
-    };
+    static constexpr int SMEM_ROWS_PER_WARP = Base::ROWS_PER_WARP;
 
     static_assert(SMEM_ROWS_PER_WARP == 4, "");
 

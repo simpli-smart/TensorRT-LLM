@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2023, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2021-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -23,51 +23,21 @@ enum class MpiTag : int
 {
     kDefault = 0,
 
-    // DecoderStepAsyncSend
-    kDecoderStepNewOutputTokensHost = 0,
-    kDecoderStepFinishedSumHost = 1,
-    kDecoderStepSequenceLengthsHost = 2,
-    kDecoderStepCumLogProbsHost = 3,
-    kDecoderStepLogProbsHost = 4,
-    kDecoderStepCacheIndirectionOutput = 5,
-    kDecoderStepAcceptedLengthsCumSumDevice = 6,
-    kDecoderStepAcceptedPackedPathsDevice = 7,
-    kDecoderStepFinishReasonsHost = 8,
+    // Values 1-23, 127-129, and 1023-1025 are retired; do not reuse.
 
-    // DecoderSlotAsyncSend
-    kDecoderSlotOutputIds = 9,
-    kDecoderSlotSequenceLengths = 10,
-    kDecoderSlotCumLogProbs = 11,
-    kDecoderSlotLogProbs = 12,
+    // KvCacheEventManager
+    kKvCacheEventSize = 1026,
+    kKvCacheEvent = 1027,
 
-    // CancelledRequestsAsyncSend
-    kCancelledRequestsNumReq = 13,
-    kCancelledRequestsIds = 14,
+    // Asynchronous context-transfer coordination.
+    kContextTransferEvent = 1028,
+    kContextTransferUpdate = 1029,
 
-    // RequestWithIdAsyncSend
-    kRequestWithIdNumReq = 15,
-    kRequestWithIdVecSize = 16,
-    kRequestWithIdPacked = 17,
+    // NCCL window allocation host consensus.
+    kNcclWindowAllocation = 1030,
 
-    // Executor
-    kExecutorNumActiveRequests = 18,
-    kExecutorLowestPriorityActiveHasValue = 19,
-    kExecutorLowestPriorityActive = 20,
-    kExecutorShouldExit = 21,
-
-    // TrtGptModelInflightBatching
-    kTrtGptModelInflightBatchingContextLogits = 22,
-    kTrtGptModelInflightBatchingGenerationLogits = 23,
-
-    // Orchestrator
-    kOrchestratorId = 127,
-    kOrchestratorData = 1023,
-    kOrchestratorStatsId = 128,
-    kOrchestratorStatsData = 1024,
-
-    // LogitsThread
-    kSpecDecLogitsId = 129,
-    kSpecDecLogitsData = 1025,
+    // NCCL communicator bootstrap.
+    kNcclUniqueId = 1031
 };
 
 } // namespace tensorrt_llm::mpi

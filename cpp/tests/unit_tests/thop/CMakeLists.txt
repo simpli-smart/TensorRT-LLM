@@ -1,16 +1,60 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2024 NVIDIA CORPORATION &
-# AFFILIATES. All rights reserved. SPDX-License-Identifier: NVIDIA TensorRT
-# Source Code License Agreement
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION &
+# AFFILIATES. All rights reserved. SPDX-License-Identifier: Apache-2.0
 #
-# NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
-# property and proprietary rights in and to this material, related documentation
-# and any modifications thereto. Any use, reproduction, disclosure or
-# distribution of this material and related documentation without an express
-# license agreement from NVIDIA CORPORATION or its affiliates is strictly
-# prohibited.
+# Licensed under the Apache License, Version 2.0 (the "License"); you may not
+# use this file except in compliance with the License. You may obtain a copy of
+# the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations under
+# the License.
 
 if(${BUILD_PYT})
-  add_gtest(thUtilsTest thUtilsTest.cpp)
-  target_link_libraries(thUtilsTest PUBLIC th_utils ${Python3_LIBRARIES}
-                                           ${TORCH_LIBRARIES})
+  add_tllm_gtest(
+    fmhaParamsTest
+    SOURCES
+    fmhaParamsTest.cpp
+    LINK_LIBRARIES
+    tllm::common_logging
+    trtllm_gen_fmha_interface
+    ${Python3_LIBRARIES}
+    ${TORCH_LIBRARIES}
+    OWNER
+    runtime
+    LABELS
+    "unit;runtime;host")
+  get_directory_property(
+    fmha_params_generated_include_dir
+    DIRECTORY "${PROJECT_SOURCE_DIR}/tensorrt_llm" DEFINITION
+              TRTLLM_FMHA_PARAMS_GENERATED_INCLUDE_DIR)
+  target_include_directories(fmhaParamsTest
+                             PRIVATE ${fmha_params_generated_include_dir})
+
+  add_tllm_gtest(
+    allreduceTacticCacheTest
+    OWNER
+    common
+    SOURCES
+    allreduceTacticCacheTest.cpp
+    LINK_LIBRARIES
+    tllm::common_logging
+    ${TORCH_LIBRARIES}
+    CUDA::cudart
+    LABELS
+    "unit;common;host")
+  add_tllm_gtest(
+    thUtilsTest
+    OWNER
+    runtime
+    SOURCES
+    thUtilsTest.cpp
+    eagerMoeWorkspaceTest.cpp
+    LINK_LIBRARIES
+    tllm::torch_utils
+    LABELS
+    "unit;runtime;thop;gpu")
 endif()

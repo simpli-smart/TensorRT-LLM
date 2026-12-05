@@ -1,5 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import gc
-import os
 import pathlib
 import pickle
 import sys
@@ -15,8 +17,8 @@ import tensorrt_llm
 from tensorrt_llm import mapping as mapping_lib
 from tensorrt_llm._torch import model_config as model_config_lib
 from tensorrt_llm._torch.models import modeling_pixtral
+from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 
-sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 mpi4py.MPI.pickle.__init__(
     cloudpickle.dumps,
@@ -27,16 +29,20 @@ mpi4py.MPI.pickle.__init__(
 # needed since we reuse the mpi executor pool, first test running will leak a thread
 pytestmark = pytest.mark.threadleak(enabled=False)
 
+# Mirror the engine's ``encoder_max_num_tokens`` runtime budget. The encoder
+# ``AttentionMetadata`` is sized once at load to this maximum; each forward
+# re-preps it with the real per-image sequence lengths.
+_ENCODER_TEST_MAX_NUM_TOKENS = 8192
 
-@pytest.fixture
-def pixtral_vision_config():
+
+def make_pixtral_vision_config():
     # Values taken from:
     # https://huggingface.co/mistralai/Mistral-Small-3.1-24B-Instruct-2503/blob/main/config.json
     return model_config_lib.ModelConfig(
         pretrained_config=transformers.PixtralVisionConfig(
             hidden_size=1024,
             num_attention_heads=16,
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             hidden_act="silu",
         ),
     )
@@ -57,10 +63,9 @@ def init_hf_model(cls, config, dtype, device):
     Instead, we lazily instantiate the model, and initialize the weights only after moving it to
     the requested `device`.
     """
-    from transformers import modeling_utils as t_modeling_utils
-
-    with t_modeling_utils.no_init_weights():
-        model = cls(config).eval()
+    # transformers 5.x removed ``no_init_weights``; weights are initialized lazily
+    # via ``model.init_weights()`` below instead.
+    model = cls(config).eval()
 
     model.to(device=device)
     model.init_weights()
@@ -71,14 +76,17 @@ def init_hf_model(cls, config, dtype, device):
 
 @torch.no_grad()
 @pytest.mark.usefixtures("set_seed")
-def test_pixtral_vision_model_vs_hf(pixtral_vision_config):
+def test_pixtral_vision_model_vs_hf():
     dtype = torch.bfloat16
     device = torch.device("cuda")
+    pixtral_vision_config = make_pixtral_vision_config()
     pretrained_config = pixtral_vision_config.pretrained_config
 
     pixtral_model = (
         modeling_pixtral.PixtralVisionModel(model_config=pixtral_vision_config).eval().to(device)
     )
+    # Engine normally calls this after model load; standalone tests must do it themselves.
+    pixtral_model.setup_attn_metadata(max_num_tokens=_ENCODER_TEST_MAX_NUM_TOKENS)
     hf_pixtral_model = init_hf_model(
         cls=hf_modeling_pixtral.PixtralVisionModel,
         config=pretrained_config,
@@ -111,13 +119,14 @@ def test_pixtral_vision_model_vs_hf(pixtral_vision_config):
 
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 @torch.no_grad()
-def test_tensor_parallelism(pixtral_vision_config, mpi_pool_executor, tmp_path):
+def test_tensor_parallelism(mpi_pool_executor, tmp_path):
     mapping = mapping_lib.Mapping(world_size=2, tp_size=2)
     if (num_available_devices := torch.cuda.device_count()) < mapping.world_size:
         pytest.skip(f"{num_available_devices=} is less than the requested {mapping.world_size}.")
 
     dtype = torch.bfloat16
     device = torch.device("cuda")
+    pixtral_vision_config = make_pixtral_vision_config()
     pretrained_config = pixtral_vision_config.pretrained_config
 
     hf_pixtral_model = init_hf_model(
@@ -134,6 +143,7 @@ def test_tensor_parallelism(pixtral_vision_config, mpi_pool_executor, tmp_path):
     pixtral_model = (
         modeling_pixtral.PixtralVisionModel(model_config=pixtral_vision_config).eval().to("cuda")
     )
+    pixtral_model.setup_attn_metadata(max_num_tokens=_ENCODER_TEST_MAX_NUM_TOKENS)
     pixtral_model.load_weights(state_dict)
     # Save the number of params to check that the model gets shared in the workers.
     num_params = sum(p.numel() for p in pixtral_model.parameters())
@@ -157,20 +167,22 @@ def test_tensor_parallelism(pixtral_vision_config, mpi_pool_executor, tmp_path):
     gc.collect()
     torch.cuda.empty_cache()
 
+    # NOTE: we cannot send `pixtral_vision_config` across the process barrier, as it contains
+    # `weakref` objects, which cannot be pickled. Instead, each worker will recreate it by
+    # calling the `make_pixtral_vision_config` function.
     world_size = mapping.world_size
-    pixtral_vision_config.mapping = mapping
     results = mpi_pool_executor.starmap(
         _run_pixtral_and_compare_against_ref,
         [
             (
-                pixtral_vision_config,
+                mapping_lib.Mapping(tp_size=world_size, world_size=world_size, rank=rank),
                 hf_weights_path,
                 pixel_values,
                 image_sizes,
                 ref_out,
                 num_params,
             )
-            for _ in range(world_size)
+            for rank in range(world_size)
         ],
     )
 
@@ -179,7 +191,7 @@ def test_tensor_parallelism(pixtral_vision_config, mpi_pool_executor, tmp_path):
 
 
 def _run_pixtral_and_compare_against_ref(
-    pixtral_vision_config: model_config_lib.ModelConfig[transformers.PixtralVisionConfig],
+    mapping: mapping_lib.Mapping,
     hf_weights_path: pathlib.Path,
     pixel_values: torch.Tensor,
     image_sizes: torch.Tensor,
@@ -197,10 +209,12 @@ def _run_pixtral_and_compare_against_ref(
     image_sizes = image_sizes.to("cuda")
     expected_output = expected_output.to("cuda")
 
-    pixtral_vision_config.mapping.rank = rank
+    pixtral_vision_config = make_pixtral_vision_config()
+    pixtral_vision_config.mapping = mapping
     pixtral_model = (
         modeling_pixtral.PixtralVisionModel(model_config=pixtral_vision_config).eval().to("cuda")
     )
+    pixtral_model.setup_attn_metadata(max_num_tokens=_ENCODER_TEST_MAX_NUM_TOKENS)
     state_dict = torch.load(hf_weights_path, map_location="cuda")
     pixtral_model.load_weights(state_dict)
 
@@ -210,9 +224,10 @@ def _run_pixtral_and_compare_against_ref(
     assert params_fraction < 1.0
     assert params_fraction == pytest.approx(1.0 / world_size, rel=1e-2)
 
-    out = pixtral_model(
-        pixel_values=pixel_values,
-        image_sizes=image_sizes,
-    )
-    torch.testing.assert_close(out, expected_output, atol=0.2, rtol=0.2)
+    with discard_nccl_window_tensor_outputs((pixel_values, image_sizes, expected_output)):
+        out = pixtral_model(
+            pixel_values=pixel_values,
+            image_sizes=image_sizes,
+        )
+        torch.testing.assert_close(out, expected_output, atol=0.2, rtol=0.2)
     return True

@@ -1,17 +1,109 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # An alternative lib to trt_test to let TRT_LLM developer run test using pure pytest command
 import contextlib
 import logging
 import os
 import platform
+import re
 import signal
 import subprocess
 import sys
 import time
+import traceback
 import warnings
 from collections.abc import Generator
 from typing import List, Optional
 
 import psutil
+
+# Match env-var names / CLI flag names that carry credentials, used to redact
+# values from subprocess invocation logs (env dumps + `--flag=value` args).
+# Patterns matched as case-insensitive substrings of the key/flag name.
+_SENSITIVE_NAME_RE = re.compile(
+    r"(?i)(secret|token|password|passwd|psw|credential"
+    r"|api[_-]?key|private[_-]?key|access[_-]?key)")
+_REDACTED = "***"
+
+
+def _is_sensitive_name(name: str) -> bool:
+    return isinstance(name, str) and bool(_SENSITIVE_NAME_RE.search(name))
+
+
+def redact_env(env):
+    """Return a shallow copy of ``env`` with sensitive values masked."""
+    if env is None:
+        return env
+    try:
+        items = env.items()
+    except AttributeError:
+        return env
+    return {k: (_REDACTED if _is_sensitive_name(k) else v) for k, v in items}
+
+
+def redact_args(args):
+    """Return a copy of ``args`` (list of CLI tokens) with sensitive values masked.
+
+    Handles both ``--flag=value`` and ``--flag value`` forms.
+    """
+    if not args:
+        return args
+    try:
+        seq = list(args)
+    except TypeError:
+        return args
+    out = []
+    i = 0
+    while i < len(seq):
+        a = seq[i]
+        if isinstance(a, str) and a.startswith("-") and "=" in a:
+            flag, sep, _ = a.partition("=")
+            if _is_sensitive_name(flag):
+                out.append(f"{flag}{sep}{_REDACTED}")
+                i += 1
+                continue
+        if (isinstance(a, str) and a.startswith("-") and _is_sensitive_name(a)
+                and i + 1 < len(seq)):
+            out.append(a)
+            out.append(_REDACTED)
+            i += 2
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+def redact_popenargs(popenargs):
+    """Return a copy of ``popenargs`` with the first arg (the command list) redacted."""
+    if not popenargs:
+        return popenargs
+    first = popenargs[0]
+    if isinstance(first, (list, tuple)):
+        return (redact_args(first), ) + tuple(popenargs[1:])
+    return popenargs
+
+
+def redact_kwargs(kwargs):
+    """Return a copy of ``kwargs`` with ``env`` redacted."""
+    if not kwargs:
+        return kwargs
+    new_kw = dict(kwargs)
+    if "env" in new_kw:
+        new_kw["env"] = redact_env(new_kw["env"])
+    return new_kw
+
 
 general_logger = logging.getLogger("general")
 general_logger.setLevel(logging.CRITICAL)
@@ -93,15 +185,35 @@ if is_linux():
             time.sleep(5)
 
             lines = []
+            torch_inductors = []
+
             for pid in sorted(target_pids):
                 try:
                     sp = psutil.Process(pid)
                     if verbose_message:
                         cmdline = sp.cmdline()
+
+                        # Detect repetitive torch inductor worker processes
+                        if len(cmdline) > 3 and \
+                            'python' in cmdline[0] and \
+                            'torch/_inductor/compile_worker/__main__.py' in cmdline[1] and \
+                            '--pickler=torch._inductor.compile_worker.subproc_pool.SubprocPickler' == cmdline[2]:
+                            torch_inductors.append(pid)
+                            continue
+
+                        # Readability for ray processes. They have a lot of empty args
+                        if cmdline and cmdline[0].startswith('ray::'):
+                            cmdline = [arg for arg in cmdline if arg]
+
                         lines.append(f"{pid}: {cmdline}")
                     persist_pids.append(pid)
                 except psutil.Error:
                     pass
+
+            if torch_inductors:
+                lines.append(
+                    f"{len(torch_inductors)}*torch inductor workers: {torch_inductors}"
+                )
 
             if persist_pids:
                 msg = f"Found leftover subprocesses: {persist_pids} launched by {p.args}"
@@ -117,7 +229,7 @@ if is_linux():
                 pass
         p.kill()
 
-elif is_windows():
+elif sys.platform == "win32":
     import pywintypes
     import win32api
     import win32job
@@ -175,26 +287,77 @@ elif is_windows():
         p.kill()
 
 
+def _append_output(message: str, stdout, stderr):
+    for name, stream in (("stdout", stdout), ("stderr", stderr)):
+        if stream is None:
+            continue
+        if isinstance(stream, bytes):
+            stream = stream.decode(errors="replace")
+        message += f"\n{name}:\n{stream}"
+    return message
+
+
+class CalledProcessErrorWithOutput(subprocess.CalledProcessError):
+    """``CalledProcessError`` whose message includes the captured output."""
+
+    def __str__(self):
+        return _append_output(super().__str__(), self.stdout, self.stderr)
+
+
+class TimeoutExpiredWithOutput(subprocess.TimeoutExpired):
+    """``TimeoutExpired`` whose message includes the captured output."""
+
+    def __str__(self):
+        return _append_output(super().__str__(), self.stdout, self.stderr)
+
+
+# Bounds collecting a killed process's output, in case a process outside the
+# cleaned-up tree still holds its pipes open.
+_OUTPUT_DRAIN_TIMEOUT = 10
+
+
+def _timeout_with_output(p: subprocess.Popen, exc: subprocess.TimeoutExpired):
+    """Returns ``exc`` as a ``TimeoutExpiredWithOutput``.
+
+    The returned exception holds all of ``p``'s output, including what an
+     earlier timed-out ``communicate`` read. ``p`` must already be killed.
+    """
+    try:
+        stdout, stderr = p.communicate(timeout=_OUTPUT_DRAIN_TIMEOUT)
+    except subprocess.TimeoutExpired as drain_exc:
+        stdout, stderr = drain_exc.stdout, drain_exc.stderr
+    return TimeoutExpiredWithOutput(exc.cmd,
+                                    exc.timeout,
+                                    output=stdout,
+                                    stderr=stderr)
+
+
 @contextlib.contextmanager
 def popen(*popenargs,
           start_new_session=True,
           suppress_output_info=False,
           **kwargs) -> Generator[subprocess.Popen]:
     if not suppress_output_info:
-        print(f"Start subprocess with popen({popenargs}, {kwargs})")
+        print(f"Start subprocess with popen({redact_popenargs(popenargs)}, "
+              f"{redact_kwargs(kwargs)})")
 
     with Popen(*popenargs, start_new_session=start_new_session, **kwargs) as p:
         try:
             yield p
             if start_new_session:
                 cleanup_process_tree(p, True, True)
-        except Exception as e:
-            cleanup_process_tree(p, start_new_session)
-            if isinstance(e, subprocess.TimeoutExpired):
+        except BaseException as e:
+            try:
+                cleanup_process_tree(p, start_new_session)
+            except Exception as ee:
+                print(
+                    f"cleanup_process_tree failed while handling exception: {''.join(traceback.format_exception(ee))}"
+                )
+            if (isinstance(e, subprocess.TimeoutExpired)
+                    and not isinstance(e, TimeoutExpiredWithOutput)
+                    and e.cmd == p.args):
                 print("Process timed out.")
-                stdout, stderr = p.communicate()
-                e.output = stdout
-                e.stderr = stderr
+                raise _timeout_with_output(p, e) from e
             raise
 
 
@@ -207,7 +370,8 @@ def call(*popenargs,
          **kwargs):
     poll_procs = poll_procs or []
     if not suppress_output_info:
-        print(f"Start subprocess with call({popenargs}, {kwargs})")
+        print(f"Start subprocess with call({redact_popenargs(popenargs)}, "
+              f"{redact_kwargs(kwargs)})")
     with popen(*popenargs,
                start_new_session=start_new_session,
                suppress_output_info=True,
@@ -216,9 +380,10 @@ def call(*popenargs,
         while True:
             try:
                 return p.wait(timeout=spin_time)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as e:
                 elapsed_time += spin_time
                 if timeout is not None and elapsed_time >= timeout:
+                    e.timeout = timeout
                     raise
             for p_poll in poll_procs:
                 if p_poll.poll() is None:
@@ -227,18 +392,20 @@ def call(*popenargs,
 
 
 def check_call(*popenargs, **kwargs):
-    print(f"Start subprocess with check_call({popenargs}, {kwargs})")
+    print(f"Start subprocess with check_call({redact_popenargs(popenargs)}, "
+          f"{redact_kwargs(kwargs)})")
     retcode = call(*popenargs, suppress_output_info=True, **kwargs)
     if retcode:
         cmd = kwargs.get("args")
         if cmd is None:
             cmd = popenargs[0]
-        raise subprocess.CalledProcessError(retcode, cmd)
+        raise CalledProcessErrorWithOutput(retcode, cmd)
     return 0
 
 
 def check_output(*popenargs, timeout=None, start_new_session=True, **kwargs):
-    print(f"Start subprocess with check_output({popenargs}, {kwargs})")
+    print(f"Start subprocess with check_output({redact_popenargs(popenargs)}, "
+          f"{redact_kwargs(kwargs)})")
     with Popen(*popenargs,
                stdout=subprocess.PIPE,
                start_new_session=start_new_session,
@@ -247,11 +414,7 @@ def check_output(*popenargs, timeout=None, start_new_session=True, **kwargs):
             stdout, stderr = process.communicate(None, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             cleanup_process_tree(process, start_new_session)
-            if is_windows():
-                exc.stdout, exc.stderr = process.communicate()
-            else:
-                process.wait()
-            raise
+            raise _timeout_with_output(process, exc) from None
         except:
             cleanup_process_tree(process, start_new_session)
             raise
@@ -259,10 +422,10 @@ def check_output(*popenargs, timeout=None, start_new_session=True, **kwargs):
         if start_new_session:
             cleanup_process_tree(process, True, True)
         if retcode:
-            raise subprocess.CalledProcessError(retcode,
-                                                process.args,
-                                                output=stdout,
-                                                stderr=stderr)
+            raise CalledProcessErrorWithOutput(retcode,
+                                               process.args,
+                                               output=stdout,
+                                               stderr=stderr)
     return stdout.decode()
 
 
@@ -301,21 +464,3 @@ def print_error(message: str) -> None:
     print(f"[ERROR] {message}")
     sys.stdout.flush()
     general_logger.error(message)
-
-
-# custom test checker
-def check_call_negative_test(*popenargs, **kwargs):
-    print(
-        f"Start subprocess with check_call_negative_test({popenargs}, {kwargs})"
-    )
-    retcode = call(*popenargs, suppress_output_info=True, **kwargs)
-    if retcode:
-        return 0
-    else:
-        cmd = kwargs.get("args")
-        if cmd is None:
-            cmd = popenargs[0]
-        print(
-            f"Subprocess expected to fail with check_call_negative_test({popenargs}, {kwargs}), but passed."
-        )
-        raise subprocess.CalledProcessError(1, cmd)

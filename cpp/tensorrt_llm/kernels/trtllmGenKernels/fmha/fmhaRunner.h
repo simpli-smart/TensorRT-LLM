@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2023, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,10 +20,11 @@
 
 #include "fmhaKernels.h"
 #include "fmhaRunnerParams.h"
+#include "tensorrt_llm/common/config.h"
 #include "tensorrt_llm/kernels/multiHeadAttentionCommon.h"
 
-namespace tensorrt_llm
-{
+TRTLLM_NAMESPACE_BEGIN
+
 namespace kernels
 {
 
@@ -31,7 +32,9 @@ class TllmGenFmhaRunner
 {
 public:
     // Constructor.
-    explicit TllmGenFmhaRunner(Data_type dtypeQ, Data_type dtypeKv, Data_type dtypeOut);
+    explicit TllmGenFmhaRunner(Data_type dtypeQ, Data_type dtypeK, Data_type dtypeV, Data_type dtypeOut,
+        int numEltsPerSageAttnBlkQ = 0, int numEltsPerSageAttnBlkK = 0, int numEltsPerSageAttnBlkP = 0,
+        int numEltsPerSageAttnBlkV = 0, bool fusesDsv4InvRopeFp8Quant = false);
 
     TllmGenFmhaRunner() = default;
 
@@ -41,6 +44,10 @@ public:
     // Check if fmha is supported with additional info.
     std::pair<bool, std::string> isSupportedWithInfo(TllmGenFmhaRunnerParams const& runnerParams) const;
 
+    // Whether run() would compile the kernel it selects for these params with NVRTC instead of launching a
+    // precompiled one.
+    bool usesNvrtc(TllmGenFmhaRunnerParams const& runnerParams);
+
     // Get the total device memory.
     size_t getTotalDeviceMemory() const;
 
@@ -49,14 +56,22 @@ public:
 
 private:
     // The input/output datatype.
-    Data_type mDtypeQ, mDtypeKv, mDtypeOut;
+    Data_type mDtypeQ, mDtypeK, mDtypeV, mDtypeOut;
     // The SM version.
     int mSM;
     // The total device memory.
     size_t mTotalDeviceMemory;
     // The class that stores all the kernels.
-    TllmGenFmhaKernel const* mKernel;
+    TllmGenFmhaKernel* mKernel;
+    // SageAttention extensions.
+    int mNumEltsPerSageAttnBlkQ;
+    int mNumEltsPerSageAttnBlkK;
+    int mNumEltsPerSageAttnBlkP;
+    int mNumEltsPerSageAttnBlkV;
+    // Whether DSv4 inverse-RoPE + FP8 quant epilogue fusion is enabled.
+    bool mFusesDsv4InvRopeFp8Quant;
 };
 
 } // namespace kernels
-} // namespace tensorrt_llm
+
+TRTLLM_NAMESPACE_END

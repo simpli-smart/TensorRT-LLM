@@ -1,13 +1,18 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2011-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: NVIDIA TensorRT Source Code License Agreement
+ * SPDX-FileCopyrightText: Copyright (c) 2011-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
  *
- * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
- * property and proprietary rights in and to this material, related
- * documentation and any modifications thereto. Any use, reproduction,
- * disclosure or distribution of this material and related documentation
- * without an express license agreement from NVIDIA CORPORATION or
- * its affiliates is strictly prohibited.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
 
 #pragma once
@@ -44,67 +49,37 @@ struct Gmem_tile_qkv
 {
 
     // The size of each LDG.
-    enum
-    {
-        BYTES_PER_LDG = 16
-    };
+    static constexpr int BYTES_PER_LDG = 16;
 
     // The size of a row in bytes.
-    enum
-    {
-        BYTES_PER_ROW = COLS * BITS_PER_ELEMENT / 8
-    };
+    static constexpr int BYTES_PER_ROW = COLS * BITS_PER_ELEMENT / 8;
 
     // The number of threads to load a "row" of the matrix.
-    enum
-    {
-        THREADS_PER_ROW = BYTES_PER_ROW / BYTES_PER_LDG
-    };
+    static constexpr int THREADS_PER_ROW = BYTES_PER_ROW / BYTES_PER_LDG;
 
     // The valid size of a row in bytes.
-    enum
-    {
-        VALID_BYTES_PER_ROW = VALID_COLS * BITS_PER_ELEMENT / 8
-    };
+    static constexpr int VALID_BYTES_PER_ROW = VALID_COLS * BITS_PER_ELEMENT / 8;
 
     // The valid number of threads to load a "row" of the matrix.
-    enum
-    {
-        VALID_THREADS_PER_ROW = VALID_BYTES_PER_ROW / BYTES_PER_LDG
-    };
+    static constexpr int VALID_THREADS_PER_ROW = VALID_BYTES_PER_ROW / BYTES_PER_LDG;
 
     // The number of "rows" loaded per LDG.
-    enum
-    {
-        ROWS_PER_LDG = Cta_tile::THREADS_PER_CTA / THREADS_PER_ROW
-    };
+    static constexpr int ROWS_PER_LDG = Cta_tile::THREADS_PER_CTA / THREADS_PER_ROW;
 
     // The number of rows.
-    enum
-    {
-        ROWS = ROWS_
-    };
+    static constexpr int ROWS = ROWS_;
 
     // The number of LDGs needed to load a chunk of the Q matrix.
-    enum
-    {
-        LDGS = fmha::Div_up<ROWS, ROWS_PER_LDG>::VALUE
-    };
+    static constexpr int LDGS = fmha::Div_up<ROWS, ROWS_PER_LDG>::VALUE;
 
     // The number of predicate registers.
-    enum
-    {
-        PRED_REGS = fmha::Compute_number_of_pred_regs<LDGS>::VALUE
-    };
+    static constexpr int PRED_REGS = fmha::Compute_number_of_pred_regs<LDGS>::VALUE;
 
     // Make sure we use a single register to store predicates.
     static_assert(PRED_REGS == 1, "");
 
     // We do not use LDGSTS (for the moment).
-    enum
-    {
-        USE_LDGSTS = USE_LDGSTS_
-    };
+    static constexpr int USE_LDGSTS = USE_LDGSTS_;
 
     // Ctor.
     template <typename Params, typename Block_info>

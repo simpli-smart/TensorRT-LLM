@@ -1,17 +1,23 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2011-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: NVIDIA TensorRT Source Code License Agreement
+ * SPDX-FileCopyrightText: Copyright (c) 2011-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
  *
- * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
- * property and proprietary rights in and to this material, related
- * documentation and any modifications thereto. Any use, reproduction,
- * disclosure or distribution of this material and related documentation
- * without an express license agreement from NVIDIA CORPORATION or
- * its affiliates is strictly prohibited.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
 
 #pragma once
 
+#include <cfloat>
 #include <fmha/traits.h>
 #include <fmha/utils.h>
 
@@ -274,52 +280,28 @@ struct Fragment_base_
     using Input_type_ = Data_type_;
 
     // Does it store the array of elements.
-    enum
-    {
-        HAS_ELTS = BITS_PER_ELT_ >= 8
-    };
+    static constexpr int HAS_ELTS = BITS_PER_ELT_ >= 8;
 
     // The number of elements.
-    enum
-    {
-        NUM_ELTS = NUM_ELTS_
-    };
+    static constexpr int NUM_ELTS = NUM_ELTS_;
 
     // The size of element in bits.
-    enum
-    {
-        BITS_PER_ELT = BITS_PER_ELT_
-    };
+    static constexpr int BITS_PER_ELT = BITS_PER_ELT_;
 
     // The size of byte of a single register.
-    enum
-    {
-        BYTES_PER_REG = 4
-    };
+    static constexpr int BYTES_PER_REG = 4;
 
     // The size in bits.
-    enum
-    {
-        BITS_PER_REG = BYTES_PER_REG * 8
-    };
+    static constexpr int BITS_PER_REG = BYTES_PER_REG * 8;
 
     // The number of registers needed to store the fragment.
-    enum
-    {
-        NUM_REGS = Div_up<NUM_ELTS * BITS_PER_ELT, BITS_PER_REG>::VALUE
-    };
+    static constexpr int NUM_REGS = Div_up<NUM_ELTS * BITS_PER_ELT, BITS_PER_REG>::VALUE;
 
     // The size in bytes (as returned by sizeof(Fragment_base<>).
-    enum
-    {
-        SIZE_IN_BYTES = NUM_REGS * BYTES_PER_REG
-    };
+    static constexpr int SIZE_IN_BYTES = NUM_REGS * BYTES_PER_REG;
 
     // The alignment.
-    enum
-    {
-        ALIGNMENT = ALIGNMENT_ > 0 ? ALIGNMENT_ : Min<NUM_REGS * BYTES_PER_REG, 16>::VALUE
-    };
+    static constexpr int ALIGNMENT = ALIGNMENT_ > 0 ? ALIGNMENT_ : Min<NUM_REGS * BYTES_PER_REG, 16>::VALUE;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -339,10 +321,7 @@ struct alignas(static_cast<int>(Base_::ALIGNMENT)) Fragment_base : public Base_
 {
 
     // The size of a load/store.
-    enum
-    {
-        BYTES_PER_LOAD_STORE = Base_::NUM_REGS * sizeof(uint32_t)
-    };
+    static constexpr int BYTES_PER_LOAD_STORE = Base_::NUM_REGS * sizeof(uint32_t);
 
     // Clear the fragment. Using PTX in that code seems to produce better SASS...
     inline __device__ void clear()
@@ -1206,49 +1185,42 @@ struct Tile_o_normalizer
     using Mma_tile = typename Traits::template Mma_tile<Cta_tile>;
 
     // The number of MMAs in M/N dimensions.
-    enum
-    {
-        MMAS_M = Mma_tile::MMAS_M
-    };
+    static constexpr int MMAS_M = Mma_tile::MMAS_M;
 
-    enum
-    {
-        MMAS_N = Mma_tile::VALID_MMAS_N
-    };
+    static constexpr int MMAS_N = Mma_tile::VALID_MMAS_N;
 
     // The number of rows per thread.
-    enum
-    {
-        ROWS_PER_THREAD = 2 * MMAS_M
-    };
+    static constexpr int ROWS_PER_THREAD = 2 * MMAS_M;
 
     // The number of registers per thread
-    enum
-    {
-        REGS_PER_THREAD = 4
-    };
+    static constexpr int REGS_PER_THREAD = 4;
 
     // Warps.
-    enum
-    {
-        WARPS_M = Cta_tile::WARPS_M
-    };
+    static constexpr int WARPS_M = Cta_tile::WARPS_M;
 
-    enum
-    {
-        WARPS_N = Cta_tile::WARPS_N
-    };
+    static constexpr int WARPS_N = Cta_tile::WARPS_N;
 
-    enum
-    {
-        WARPS_K = Cta_tile::WARPS_K
-    };
+    static constexpr int WARPS_K = Cta_tile::WARPS_K;
 
     // softmax data bytes
-    enum
+    static constexpr int BYTES_PER_ELEMENT = sizeof(float);
+
+    // Initialize the attention sinks.
+    template <typename Params, typename Block_info>
+    inline __device__ Tile_o_normalizer(Params const& params, Block_info const& binfo)
+        : attention_sink_value_(params.attention_sinks != nullptr ? params.attention_sinks[binfo.bidh] : -FLT_MAX)
     {
-        BYTES_PER_ELEMENT = sizeof(float)
-    };
+    }
+
+    // Update the sum when attention sinks are used.
+    inline __device__ void update_sum(float const (&max)[ROWS_PER_THREAD], float (&sum)[ROWS_PER_THREAD])
+    {
+#pragma unroll
+        for (int i = 0; i < ROWS_PER_THREAD; ++i)
+        {
+            sum[i] += expf(attention_sink_value_ - max[i]);
+        }
+    }
 
     // Update o.
     inline __device__ void update(Fragment_accu (&acc_o)[MMAS_M][MMAS_N], float (&curr_max)[ROWS_PER_THREAD],
@@ -1331,8 +1303,9 @@ struct Tile_o_normalizer
     }
 
     // Update o.
-    inline __device__ void final_update(Fragment_accu (&acc_o)[MMAS_M][MMAS_N], float const (&sum)[ROWS_PER_THREAD])
+    inline __device__ void final_update(Fragment_accu (&acc_o)[MMAS_M][MMAS_N], float (&sum)[ROWS_PER_THREAD])
     {
+
 #ifdef HALF_ACCUMULATION_FOR_FLASH_ATTENTION // Half accumulation
 #pragma unroll
         for (int mi = 0; mi < MMAS_M; ++mi)
@@ -1403,6 +1376,9 @@ struct Tile_o_normalizer
         }
 #endif // defined HALF_ACCUMULATION_FOR_FLASH_ATTENTION
     }
+
+    // Attention sink value.
+    float attention_sink_value_;
 };
 
 template <typename Traits, typename Cta_tile>
@@ -1416,50 +1392,43 @@ struct Tile_o_normalizer_fp32
     using Mma_tile = typename Traits::template Mma_tile<Cta_tile>;
 
     // The number of MMAs in the M dimension.
-    enum
-    {
-        MMAS_M = Mma_tile::MMAS_M
-    };
+    static constexpr int MMAS_M = Mma_tile::MMAS_M;
 
     // The number of MMAs in the N dimension.
-    enum
-    {
-        MMAS_N = Mma_tile::VALID_MMAS_N
-    };
+    static constexpr int MMAS_N = Mma_tile::VALID_MMAS_N;
 
     // The number of rows per thread.
-    enum
-    {
-        ROWS_PER_THREAD = 2 * MMAS_M
-    };
+    static constexpr int ROWS_PER_THREAD = 2 * MMAS_M;
 
     // The number of registers per thread.
-    enum
-    {
-        REGS_PER_THREAD = 8
-    };
+    static constexpr int REGS_PER_THREAD = 8;
 
     // Warps.
-    enum
-    {
-        WARPS_M = Cta_tile::WARPS_M
-    };
+    static constexpr int WARPS_M = Cta_tile::WARPS_M;
 
-    enum
-    {
-        WARPS_N = Cta_tile::WARPS_N
-    };
+    static constexpr int WARPS_N = Cta_tile::WARPS_N;
 
-    enum
-    {
-        WARPS_K = Cta_tile::WARPS_K
-    };
+    static constexpr int WARPS_K = Cta_tile::WARPS_K;
 
     // softmax data bytes
-    enum
+    static constexpr int BYTES_PER_ELEMENT = sizeof(float);
+
+    // Initialize the attention sinks.
+    template <typename Params, typename Block_info>
+    inline __device__ Tile_o_normalizer_fp32(Params const& params, Block_info const& binfo)
+        : attention_sink_value_(params.attention_sinks != nullptr ? params.attention_sinks[binfo.bidh] : -FLT_MAX)
     {
-        BYTES_PER_ELEMENT = sizeof(float)
-    };
+    }
+
+    // Update the sum when attention sinks are used.
+    inline __device__ void update_sum(float const (&max)[ROWS_PER_THREAD], float (&sum)[ROWS_PER_THREAD])
+    {
+#pragma unroll
+        for (int i = 0; i < ROWS_PER_THREAD; ++i)
+        {
+            sum[i] += expf(attention_sink_value_ - max[i]);
+        }
+    }
 
     // Update o.
     inline __device__ void update(Fragment_accu (&acc_o)[MMAS_M][MMAS_N], float (&curr_max)[ROWS_PER_THREAD],
@@ -1501,7 +1470,7 @@ struct Tile_o_normalizer_fp32
     }
 
     // Update o after P * V
-    inline __device__ void final_update(Fragment_accu (&acc_o)[MMAS_M][MMAS_N], float const (&sum)[ROWS_PER_THREAD])
+    inline __device__ void final_update(Fragment_accu (&acc_o)[MMAS_M][MMAS_N], float (&sum)[ROWS_PER_THREAD])
     {
 
 #pragma unroll
@@ -1517,9 +1486,7 @@ struct Tile_o_normalizer_fp32
                 int jj = 2 * mi + ii;
 
                 // The diviser.
-                // printf("curr_sum_[ii] %lf %lf \n", curr_sum_[ii], curr_sum_[ii]);
                 beta[ii] = (sum[jj] == 0.f || sum[jj] != sum[jj]) ? 1.f : 1.f / sum[jj];
-                // printf("beta %lf \n", beta[ii]);
             }
 
 #pragma unroll
@@ -1538,6 +1505,9 @@ struct Tile_o_normalizer_fp32
             }
         }
     }
+
+    // Attention sink value.
+    float attention_sink_value_;
 };
 
 template <typename Cta_tile>
@@ -1550,8 +1520,12 @@ struct Tile_o_normalizer<Ampere_hmma_fp32_traits, Cta_tile>
     // The base class.
     using Base = Tile_o_normalizer_fp32<Traits, Cta_tile>;
 
-    // Default ctor
-    Tile_o_normalizer() = default;
+    // The ctor.
+    template <typename Params, typename Block_info>
+    inline __device__ Tile_o_normalizer(Params const& params, Block_info const& binfo)
+        : Base(params, binfo)
+    {
+    }
 };
 
 template <typename Cta_tile>
@@ -1564,10 +1538,15 @@ struct Tile_o_normalizer<Ampere_hmma_bf16_traits, Cta_tile>
     // The base class.
     using Base = Tile_o_normalizer_fp32<Traits, Cta_tile>;
 
-    // Default ctor
-    Tile_o_normalizer() = default;
+    // The ctor.
+    template <typename Params, typename Block_info>
+    inline __device__ Tile_o_normalizer(Params const& params, Block_info const& binfo)
+        : Base(params, binfo)
+    {
+    }
 };
 
+// The attention sinks are not enabled for Volta.
 template <typename Cta_tile>
 struct Tile_o_normalizer<Volta_hmma_fp16_16x16x16_traits, Cta_tile>
 {
@@ -1582,27 +1561,15 @@ struct Tile_o_normalizer<Volta_hmma_fp16_16x16x16_traits, Cta_tile>
     using Mma_tile = typename Traits::template Mma_tile<Cta_tile>;
 
     // The number of MMAs in M/N dimensions.
-    enum
-    {
-        MMAS_M = Mma_tile::MMAS_M
-    };
+    static constexpr int MMAS_M = Mma_tile::MMAS_M;
 
-    enum
-    {
-        MMAS_N = Mma_tile::VALID_MMAS_N
-    };
+    static constexpr int MMAS_N = Mma_tile::VALID_MMAS_N;
 
     // The number of rows per thread.
-    enum
-    {
-        ROWS_PER_THREAD = MMAS_M
-    };
+    static constexpr int ROWS_PER_THREAD = MMAS_M;
 
     // The number of registers per thread
-    enum
-    {
-        REGS_PER_THREAD = 8
-    };
+    static constexpr int REGS_PER_THREAD = 8;
 
     // Update o.
     inline __device__ void update(Fragment_accu (&acc_o)[MMAS_M][MMAS_N], float (&curr_max)[ROWS_PER_THREAD],
@@ -1747,8 +1714,23 @@ struct Tile_o_normalizer<Ada_qmma_e4m3_fp32_traits, Cta_tile>
     // The base class.
     using Base = Tile_o_normalizer_fp32<Traits, Cta_tile>;
 
-    // Default ctor
-    Tile_o_normalizer() = default;
+    // The ctor.
+    template <typename Params, typename Block_info>
+    inline __device__ Tile_o_normalizer(Params const& params, Block_info const& binfo)
+        : Base(params, binfo)
+    {
+    }
+
+    // Update the sum.
+    inline __device__ void update_sum(float const (&max)[Base::ROWS_PER_THREAD], float (&sum)[Base::ROWS_PER_THREAD])
+    {
+// Take the log2f(Traits::SOFTMAX_FP_QUANT_SCALE) into account as the same scale has been applied to sum.
+#pragma unroll
+        for (int i = 0; i < Base::ROWS_PER_THREAD; ++i)
+        {
+            sum[i] += expf(this->attention_sink_value_ - max[i]) * Traits::SOFTMAX_FP_QUANT_SCALE;
+        }
+    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1769,25 +1751,20 @@ struct Tile_o_normalizer<Ada_qmma_e4m3_fp32_traits, Cta_tile, true>
     using Mma_tile = typename Traits::template Mma_tile<Cta_tile>;
 
     // The number of MMAs in the M dimension.
-    enum
-    {
-        MMAS_M = Mma_tile::MMAS_M
-    };
+    static constexpr int MMAS_M = Mma_tile::MMAS_M;
 
     // The number of MMAs in the N dimension.
-    enum
-    {
-        MMAS_N = Mma_tile::VALID_MMAS_N
-    };
+    static constexpr int MMAS_N = Mma_tile::VALID_MMAS_N;
 
     // The number of registers per thread.
-    enum
-    {
-        REGS_PER_THREAD = 8
-    };
+    static constexpr int REGS_PER_THREAD = 8;
 
-    // Default ctor
-    Tile_o_normalizer() = default;
+    // The ctor.
+    template <typename Params, typename Block_info>
+    inline __device__ Tile_o_normalizer(Params const& params, Block_info const& binfo)
+        : Base(params, binfo)
+    {
+    }
 
     inline __device__ void merge(Fragment_accu (&acc_dst)[MMAS_M][MMAS_N], Fragment_accu (&acc_src)[MMAS_M][MMAS_N])
     {
@@ -1853,49 +1830,25 @@ struct Softmax_saver
 {
 
     // The number of MMAs in M/N dimensions.
-    enum
-    {
-        MMAS_M = Mma_tile::MMAS_M
-    };
+    static constexpr int MMAS_M = Mma_tile::MMAS_M;
 
-    enum
-    {
-        MMAS_N = Mma_tile::VALID_MMAS_N
-    };
+    static constexpr int MMAS_N = Mma_tile::VALID_MMAS_N;
 
     // The number of rows per thread.
-    enum
-    {
-        ROWS_PER_THREAD = 2 * MMAS_M
-    };
+    static constexpr int ROWS_PER_THREAD = 2 * MMAS_M;
 
     // The number of registers per thread
-    enum
-    {
-        REGS_PER_THREAD = 4
-    };
+    static constexpr int REGS_PER_THREAD = 4;
 
     // Warps.
-    enum
-    {
-        WARPS_M = Cta_tile::WARPS_M
-    };
+    static constexpr int WARPS_M = Cta_tile::WARPS_M;
 
-    enum
-    {
-        WARPS_N = Cta_tile::WARPS_N
-    };
+    static constexpr int WARPS_N = Cta_tile::WARPS_N;
 
-    enum
-    {
-        WARPS_K = Cta_tile::WARPS_K
-    };
+    static constexpr int WARPS_K = Cta_tile::WARPS_K;
 
     // softmax data bytes
-    enum
-    {
-        BYTES_PER_ELEMENT = sizeof(float)
-    };
+    static constexpr int BYTES_PER_ELEMENT = sizeof(float);
 
     // Ctor.
     template <typename Params, typename Block_info>
@@ -1904,8 +1857,7 @@ struct Softmax_saver
         , softmax_sum_ptr_(reinterpret_cast<char*>(params.softmax_stats_ptr))
         , softmax_stats_stride_in_bytes_(params.softmax_stats_stride_in_bytes)
     {
-        size_t softmax_max_off = sizeof(float) * params.b * params.s * params.h;
-        softmax_max_ptr_ = reinterpret_cast<char*>(params.softmax_stats_ptr) + softmax_max_off;
+        softmax_max_ptr_ = reinterpret_cast<char*>(params.softmax_stats_ptr);
 
         int warp = threadIdx.x / Cta_tile::THREADS_PER_WARP;
         int lane = threadIdx.x % Cta_tile::THREADS_PER_WARP;
@@ -1917,9 +1869,9 @@ struct Softmax_saver
         store_softmax_ = (lane % 4 == 0 && int(warp / WARPS_M) == 0);
 
         // assume fixed seq length for the batch
-        size_t const bh_offset = (binfo.sum_s * params.h + binfo.bidh) * sizeof(float);
-        softmax_sum_ptr_ += bh_offset + row0_ * params.softmax_stats_stride_in_bytes;
+        size_t const bh_offset = (binfo.sum_s * params.h + binfo.bidh) * sizeof(float) * 2;
         softmax_max_ptr_ += bh_offset + row0_ * params.softmax_stats_stride_in_bytes;
+        softmax_sum_ptr_ += bh_offset + row0_ * params.softmax_stats_stride_in_bytes + sizeof(float);
     };
 
     inline __device__ void store(int q_loop, float* p_sum, float* p_max)
@@ -1938,19 +1890,19 @@ struct Softmax_saver
                 int row_offset = q_loop * Cta_tile::M + mi * Mma_tile::M_PER_MMA_PER_CTA;
                 if (row0_ + row_offset < actual_q_len_)
                 {
-                    fmha::stg(softmax_sum_ptr_ + row_offset * softmax_stats_stride_in_bytes_, sum0);
                     fmha::stg(softmax_max_ptr_ + row_offset * softmax_stats_stride_in_bytes_, max0);
+                    fmha::stg(softmax_sum_ptr_ + row_offset * softmax_stats_stride_in_bytes_, sum0);
                 }
                 if (row0_ + row_offset + 8 < actual_q_len_)
                 {
-                    fmha::stg(softmax_sum_ptr_ + (row_offset + 8) * softmax_stats_stride_in_bytes_, sum1);
                     fmha::stg(softmax_max_ptr_ + (row_offset + 8) * softmax_stats_stride_in_bytes_, max1);
+                    fmha::stg(softmax_sum_ptr_ + (row_offset + 8) * softmax_stats_stride_in_bytes_, sum1);
                 }
             }
         }
     }
 
-    // ptr
+    // ptr (total_token_q, h, 2) float
     char* softmax_sum_ptr_ = nullptr;
     char* softmax_max_ptr_ = nullptr;
 
@@ -1979,49 +1931,25 @@ struct Fragment_updater
     using Mma_tile = typename Traits::template Mma_tile<Cta_tile>;
 
     // The number of MMAs in M/N dimensions.
-    enum
-    {
-        MMAS_M = Mma_tile::MMAS_M
-    };
+    static constexpr int MMAS_M = Mma_tile::MMAS_M;
 
-    enum
-    {
-        MMAS_N = Mma_tile::VALID_MMAS_N
-    };
+    static constexpr int MMAS_N = Mma_tile::VALID_MMAS_N;
 
     // The number of rows per thread.
-    enum
-    {
-        ROWS_PER_THREAD = 2 * MMAS_M
-    };
+    static constexpr int ROWS_PER_THREAD = 2 * MMAS_M;
 
     // The number of registers per thread
-    enum
-    {
-        REGS_PER_THREAD = 4
-    };
+    static constexpr int REGS_PER_THREAD = 4;
 
     // Warps.
-    enum
-    {
-        WARPS_M = Cta_tile::WARPS_M
-    };
+    static constexpr int WARPS_M = Cta_tile::WARPS_M;
 
-    enum
-    {
-        WARPS_N = Cta_tile::WARPS_N
-    };
+    static constexpr int WARPS_N = Cta_tile::WARPS_N;
 
-    enum
-    {
-        WARPS_K = Cta_tile::WARPS_K
-    };
+    static constexpr int WARPS_K = Cta_tile::WARPS_K;
 
     // softmax data bytes
-    enum
-    {
-        BYTES_PER_ELEMENT = sizeof(float)
-    };
+    static constexpr int BYTES_PER_ELEMENT = sizeof(float);
 
     // Ctor.
     template <typename Params, typename Block_info>
@@ -2219,50 +2147,26 @@ struct Fragment_updater_ampere_fp32
     using Mma_tile = typename Traits::template Mma_tile<Cta_tile>;
 
     // The number of MMAs in the M dimension.
-    enum
-    {
-        MMAS_M = Mma_tile::MMAS_M
-    };
+    static constexpr int MMAS_M = Mma_tile::MMAS_M;
 
     // The number of MMAs in the N dimension.
-    enum
-    {
-        MMAS_N = Mma_tile::VALID_MMAS_N
-    };
+    static constexpr int MMAS_N = Mma_tile::VALID_MMAS_N;
 
     // The number of rows per thread.
-    enum
-    {
-        ROWS_PER_THREAD = 2 * MMAS_M
-    };
+    static constexpr int ROWS_PER_THREAD = 2 * MMAS_M;
 
     // The number of registers per thread.
-    enum
-    {
-        REGS_PER_THREAD = 8
-    };
+    static constexpr int REGS_PER_THREAD = 8;
 
     // Warps.
-    enum
-    {
-        WARPS_M = Cta_tile::WARPS_M
-    };
+    static constexpr int WARPS_M = Cta_tile::WARPS_M;
 
-    enum
-    {
-        WARPS_N = Cta_tile::WARPS_N
-    };
+    static constexpr int WARPS_N = Cta_tile::WARPS_N;
 
-    enum
-    {
-        WARPS_K = Cta_tile::WARPS_K
-    };
+    static constexpr int WARPS_K = Cta_tile::WARPS_K;
 
     // softmax data bytes
-    enum
-    {
-        BYTES_PER_ELEMENT = sizeof(float)
-    };
+    static constexpr int BYTES_PER_ELEMENT = sizeof(float);
 
     // Ctor.
     template <typename Params, typename Block_info>
@@ -2543,27 +2447,15 @@ struct Fragment_updater<Volta_hmma_fp16_16x16x16_traits, Cta_tile>
     using Mma_tile = typename Traits::template Mma_tile<Cta_tile>;
 
     // The number of MMAs in M/N dimensions.
-    enum
-    {
-        MMAS_M = Mma_tile::MMAS_M
-    };
+    static constexpr int MMAS_M = Mma_tile::MMAS_M;
 
-    enum
-    {
-        MMAS_N = Mma_tile::VALID_MMAS_N
-    };
+    static constexpr int MMAS_N = Mma_tile::VALID_MMAS_N;
 
     // The number of rows per thread.
-    enum
-    {
-        ROWS_PER_THREAD = MMAS_M
-    };
+    static constexpr int ROWS_PER_THREAD = MMAS_M;
 
     // The number of registers per thread
-    enum
-    {
-        REGS_PER_THREAD = 8
-    };
+    static constexpr int REGS_PER_THREAD = 8;
 
     // init all statistics
     inline __device__ Fragment_updater()

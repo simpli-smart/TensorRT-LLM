@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,14 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Iterable, List, Optional, Union
+from typing import Iterable, List, Optional
 
 import click
 import datasets
 import evaluate
 
 from .. import LLM as PyTorchLLM
-from .._tensorrt_engine import LLM
 from ..llmapi import RequestOutput
 from ..logger import logger
 from ..sampling_params import SamplingParams
@@ -34,16 +33,15 @@ class CnnDailymail(Evaluator):
                  random_seed: int = 0,
                  rouge_path: Optional[str] = None,
                  apply_chat_template: bool = False,
-                 system_prompt: Optional[str] = None):
+                 system_prompt: Optional[str] = None,
+                 output_dir: Optional[str] = None):
         super().__init__(random_seed=random_seed,
                          apply_chat_template=apply_chat_template,
-                         system_prompt=system_prompt)
+                         system_prompt=system_prompt,
+                         output_dir=output_dir)
         if dataset_path is None:
-            dataset_path = "ccdv/cnn_dailymail"
-        self.data = datasets.load_dataset(dataset_path,
-                                          "3.0.0",
-                                          split="test",
-                                          trust_remote_code=True)
+            dataset_path = "cnn_dailymail"
+        self.data = datasets.load_dataset(dataset_path, "3.0.0", split="test")
         self.data = self.data.shuffle(random_seed)
         if num_samples is None:
             self.num_samples = self.data.num_rows
@@ -111,13 +109,18 @@ class CnnDailymail(Evaluator):
                   type=int,
                   default=100,
                   help="Maximum generation length.")
+    @click.option("--output_dir",
+                  type=str,
+                  default=None,
+                  help="Directory to save the task infos.")
     @click.pass_context
     @staticmethod
     def command(ctx, dataset_path: Optional[str], num_samples: int,
                 random_seed: int, rouge_path: Optional[str],
                 apply_chat_template: bool, system_prompt: Optional[str],
-                max_input_length: int, max_output_length: int) -> None:
-        llm: Union[LLM, PyTorchLLM] = ctx.obj
+                max_input_length: int, max_output_length: int,
+                output_dir: Optional[str]) -> None:
+        llm: PyTorchLLM = ctx.obj
         sampling_params = SamplingParams(
             max_tokens=max_output_length,
             truncate_prompt_tokens=max_input_length)
@@ -126,6 +129,7 @@ class CnnDailymail(Evaluator):
                                  random_seed=random_seed,
                                  rouge_path=rouge_path,
                                  apply_chat_template=apply_chat_template,
-                                 system_prompt=system_prompt)
+                                 system_prompt=system_prompt,
+                                 output_dir=output_dir)
         evaluator.evaluate(llm, sampling_params)
         llm.shutdown()

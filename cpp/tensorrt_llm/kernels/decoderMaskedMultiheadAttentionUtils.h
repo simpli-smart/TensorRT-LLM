@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "tensorrt_llm/common/config.h"
 #include "tensorrt_llm/common/cudaTypeUtils.cuh"
 #include "tensorrt_llm/kernels/gptKernels.h"
 #include <stdint.h>
@@ -31,8 +32,13 @@ using tensorrt_llm::common::float22bf162;
 using tensorrt_llm::common::hsub2;
 #endif
 
-namespace tensorrt_llm
-{
+#ifdef ENABLE_FP8
+using tensorrt_llm::common::fp8x2_to_float2;
+using tensorrt_llm::common::fp8x4_to_float4;
+#endif
+
+TRTLLM_NAMESPACE_BEGIN
+
 namespace kernels
 {
 
@@ -1206,8 +1212,8 @@ inline __device__ float4 fma(float4 a, fp8_4_t b, float4 fc)
     };
 
     fp8_4 = b;
-    float2 fb0 = float2(fp8_2[0]);
-    float2 fb1 = float2(fp8_2[1]);
+    float2 fb0 = fp8x2_to_float2(fp8_2[0]);
+    float2 fb1 = fp8x2_to_float2(fp8_2[1]);
 
     fd.x = fma(a.x, fb0.x, fc.x);
     fd.y = fma(a.y, fb0.y, fc.y);
@@ -1229,8 +1235,8 @@ inline __device__ float4 fma(float a, fp8_4_t b, float4 fc)
     };
 
     fp8_4 = b;
-    float2 fb0 = float2(fp8_2[0]);
-    float2 fb1 = float2(fp8_2[1]);
+    float2 fb0 = fp8x2_to_float2(fp8_2[0]);
+    float2 fb1 = fp8x2_to_float2(fp8_2[1]);
 
     fd.x = fma(a, fb0.x, fc.x);
     fd.y = fma(a, fb0.y, fc.y);
@@ -1263,10 +1269,10 @@ inline __device__ Float8_ fma(uint4 a, fp8_8_t b, Float8_ fc)
 
     fp8_8 = b;
 
-    fd.x = fma(a.x, float2(fp8_2[0]), fc.x);
-    fd.y = fma(a.y, float2(fp8_2[1]), fc.y);
-    fd.z = fma(a.z, float2(fp8_2[2]), fc.z);
-    fd.w = fma(a.w, float2(fp8_2[3]), fc.w);
+    fd.x = fma(a.x, fp8x2_to_float2(fp8_2[0]), fc.x);
+    fd.y = fma(a.y, fp8x2_to_float2(fp8_2[1]), fc.y);
+    fd.z = fma(a.z, fp8x2_to_float2(fp8_2[2]), fc.z);
+    fd.w = fma(a.w, fp8x2_to_float2(fp8_2[3]), fc.w);
 
     return fd;
 }
@@ -1285,10 +1291,10 @@ inline __device__ Float8_ fma(Float8_ fa, fp8_8_t b, Float8_ fc)
 
     fp8_8 = b;
 
-    fd.x = fma(fa.x, float2(fp8_2[0]), fc.x);
-    fd.y = fma(fa.y, float2(fp8_2[1]), fc.y);
-    fd.z = fma(fa.z, float2(fp8_2[2]), fc.z);
-    fd.w = fma(fa.w, float2(fp8_2[3]), fc.w);
+    fd.x = fma(fa.x, fp8x2_to_float2(fp8_2[0]), fc.x);
+    fd.y = fma(fa.y, fp8x2_to_float2(fp8_2[1]), fc.y);
+    fd.z = fma(fa.z, fp8x2_to_float2(fp8_2[2]), fc.z);
+    fd.w = fma(fa.w, fp8x2_to_float2(fp8_2[3]), fc.w);
 
     return fd;
 }
@@ -1307,10 +1313,10 @@ inline __device__ Float8_ fma(float a, fp8_8_t b, Float8_ fc)
 
     fp8_8 = b;
 
-    fd.x = fma(a, float2(fp8_2[0]), fc.x);
-    fd.y = fma(a, float2(fp8_2[1]), fc.y);
-    fd.z = fma(a, float2(fp8_2[2]), fc.z);
-    fd.w = fma(a, float2(fp8_2[3]), fc.w);
+    fd.x = fma(a, fp8x2_to_float2(fp8_2[0]), fc.x);
+    fd.y = fma(a, fp8x2_to_float2(fp8_2[1]), fc.y);
+    fd.z = fma(a, fp8x2_to_float2(fp8_2[2]), fc.z);
+    fd.w = fma(a, fp8x2_to_float2(fp8_2[3]), fc.w);
 
     return fd;
 }
@@ -1336,10 +1342,10 @@ inline __device__ Float8_ fma(bf16_8_t a, fp8_8_t b, Float8_ fc)
 
     fp8_8 = b;
 
-    fd.x = fma(a.x, float2(fp8_2[0]), fc.x);
-    fd.y = fma(a.y, float2(fp8_2[1]), fc.y);
-    fd.z = fma(a.z, float2(fp8_2[2]), fc.z);
-    fd.w = fma(a.w, float2(fp8_2[3]), fc.w);
+    fd.x = fma(a.x, fp8x2_to_float2(fp8_2[0]), fc.x);
+    fd.y = fma(a.y, fp8x2_to_float2(fp8_2[1]), fc.y);
+    fd.z = fma(a.z, fp8x2_to_float2(fp8_2[2]), fc.z);
+    fd.w = fma(a.w, fp8x2_to_float2(fp8_2[3]), fc.w);
 
     return fd;
 }
@@ -2136,10 +2142,10 @@ inline __device__ Float8_ mul(uint4 a, fp8_8_t b)
 
     fp8_8 = b;
 
-    fc.x = mul<float2, uint32_t, float2>(a.x, float2(fp8_2[0]));
-    fc.y = mul<float2, uint32_t, float2>(a.y, float2(fp8_2[1]));
-    fc.z = mul<float2, uint32_t, float2>(a.z, float2(fp8_2[2]));
-    fc.w = mul<float2, uint32_t, float2>(a.w, float2(fp8_2[3]));
+    fc.x = mul<float2, uint32_t, float2>(a.x, fp8x2_to_float2(fp8_2[0]));
+    fc.y = mul<float2, uint32_t, float2>(a.y, fp8x2_to_float2(fp8_2[1]));
+    fc.z = mul<float2, uint32_t, float2>(a.z, fp8x2_to_float2(fp8_2[2]));
+    fc.w = mul<float2, uint32_t, float2>(a.w, fp8x2_to_float2(fp8_2[3]));
 
     return fc;
 }
@@ -2159,10 +2165,10 @@ inline __device__ Float8_ mul(Float8_ fa, fp8_8_t b)
 
     fp8_8 = b;
 
-    fc.x = mul<float2, float2, float2>(fa.x, float2(fp8_2[0]));
-    fc.y = mul<float2, float2, float2>(fa.y, float2(fp8_2[1]));
-    fc.z = mul<float2, float2, float2>(fa.z, float2(fp8_2[2]));
-    fc.w = mul<float2, float2, float2>(fa.w, float2(fp8_2[3]));
+    fc.x = mul<float2, float2, float2>(fa.x, fp8x2_to_float2(fp8_2[0]));
+    fc.y = mul<float2, float2, float2>(fa.y, fp8x2_to_float2(fp8_2[1]));
+    fc.z = mul<float2, float2, float2>(fa.z, fp8x2_to_float2(fp8_2[2]));
+    fc.w = mul<float2, float2, float2>(fa.w, fp8x2_to_float2(fp8_2[3]));
 
     return fc;
 }
@@ -2183,8 +2189,8 @@ inline __device__ Float4_ mul(float fa, fp8_4_t b)
     fp8_4 = b;
     float2 fa2 = make_float2(fa, fa);
 
-    fc.x = mul<float2, float2, float2>(fa2, float2(fp8_2[0]));
-    fc.y = mul<float2, float2, float2>(fa2, float2(fp8_2[1]));
+    fc.x = mul<float2, float2, float2>(fa2, fp8x2_to_float2(fp8_2[0]));
+    fc.y = mul<float2, float2, float2>(fa2, fp8x2_to_float2(fp8_2[1]));
 
     return fc;
 }
@@ -2214,10 +2220,10 @@ inline __device__ Float8_ mul(float fa, fp8_8_t b)
     fp8_8 = b;
     float2 fa2 = make_float2(fa, fa);
 
-    fc.x = mul<float2, float2, float2>(fa2, float2(fp8_2[0]));
-    fc.y = mul<float2, float2, float2>(fa2, float2(fp8_2[1]));
-    fc.z = mul<float2, float2, float2>(fa2, float2(fp8_2[2]));
-    fc.w = mul<float2, float2, float2>(fa2, float2(fp8_2[3]));
+    fc.x = mul<float2, float2, float2>(fa2, fp8x2_to_float2(fp8_2[0]));
+    fc.y = mul<float2, float2, float2>(fa2, fp8x2_to_float2(fp8_2[1]));
+    fc.z = mul<float2, float2, float2>(fa2, fp8x2_to_float2(fp8_2[2]));
+    fc.w = mul<float2, float2, float2>(fa2, fp8x2_to_float2(fp8_2[3]));
 
     return fc;
 }
@@ -2237,10 +2243,10 @@ inline __device__ Float8_ mul(bf16_8_t a, fp8_8_t b)
 
     fp8_8 = b;
 
-    fc.x = mul<float2, __nv_bfloat162, float2>(a.x, float2(fp8_2[0]));
-    fc.y = mul<float2, __nv_bfloat162, float2>(a.y, float2(fp8_2[1]));
-    fc.z = mul<float2, __nv_bfloat162, float2>(a.z, float2(fp8_2[2]));
-    fc.w = mul<float2, __nv_bfloat162, float2>(a.w, float2(fp8_2[3]));
+    fc.x = mul<float2, __nv_bfloat162, float2>(a.x, fp8x2_to_float2(fp8_2[0]));
+    fc.y = mul<float2, __nv_bfloat162, float2>(a.y, fp8x2_to_float2(fp8_2[1]));
+    fc.z = mul<float2, __nv_bfloat162, float2>(a.z, fp8x2_to_float2(fp8_2[2]));
+    fc.w = mul<float2, __nv_bfloat162, float2>(a.w, fp8x2_to_float2(fp8_2[3]));
     return fc;
 }
 
@@ -2259,8 +2265,8 @@ inline __device__ float4 mul(float4 fa, fp8_4_t b)
 
     fp8_4 = b;
 
-    float2 fb0 = float2(fp8_2[0]);
-    float2 fb1 = float2(fp8_2[1]);
+    float2 fb0 = fp8x2_to_float2(fp8_2[0]);
+    float2 fb1 = fp8x2_to_float2(fp8_2[1]);
 
     fc.x = fa.x * fb0.x;
     fc.y = fa.y * fb0.y;
@@ -2609,8 +2615,8 @@ inline __device__ void update_rotary_base_n_scale(float& base, float& scale, Rot
     }
 }
 
-inline __device__ float2 rotary_embedding_coefficient(float const* inv_freq_cache, int const zid,
-    int const rot_embed_dim, float const base, float const scale, float const mscale, float const t_step,
+inline __device__ float2 rotary_embedding_coefficient(float const* inv_freq_cache, float2 const* cos_sin_cache,
+    int const zid, int const rot_embed_dim, float const base, float const scale, float const mscale, float const t_step,
     int const vision_start = -1, int const vision_length = -1)
 {
     float real_step = t_step;
@@ -2631,7 +2637,12 @@ inline __device__ float2 rotary_embedding_coefficient(float const* inv_freq_cach
         }
     }
     // Load from global memory cache if it is not nullptr.
-    if (inv_freq_cache)
+    if (cos_sin_cache)
+    {
+        float2 const cos_sin = cos_sin_cache[zid / 2];
+        return {cos_sin.x, cos_sin.y};
+    }
+    else if (inv_freq_cache)
     {
         float const inv_freq = float(real_step) * inv_freq_cache[zid / 2];
         return {cosf(inv_freq) * mscale, sinf(inv_freq) * mscale};
@@ -2668,48 +2679,49 @@ inline __device__ __nv_bfloat162 rotary_embedding_transform(const __nv_bfloat162
 #endif
 
 inline __device__ void apply_rotary_embedding(float& q, int zid, int rot_embed_dim, float base, float scale, int t_step,
-    float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1, int vision_length = -1)
+    float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr, float mscale = 1.0f,
+    int vision_start = -1, int vision_length = -1)
 {
     return;
 }
 
 inline __device__ void apply_rotary_embedding(float& q, float& k, int zid, int rot_embed_dim, float base, float scale,
-    int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1,
-    int vision_length = -1)
+    int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr, float mscale = 1.0f,
+    int vision_start = -1, int vision_length = -1)
 {
     return;
 }
 
 inline __device__ void apply_rotary_embedding(float2& q, int tid, int rot_embed_dim, float base, float scale,
-    int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1,
-    int vision_length = -1)
+    int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr, float mscale = 1.0f,
+    int vision_start = -1, int vision_length = -1)
 {
     if (2 * tid >= rot_embed_dim)
     {
         return;
     }
-    auto const coef = rotary_embedding_coefficient(
-        inv_freq_cache, 2 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 2 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
     q = rotary_embedding_transform(q, coef);
 }
 
 inline __device__ void apply_rotary_embedding(float2& q, float2& k, int tid, int rot_embed_dim, float base, float scale,
-    int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1,
-    int vision_length = -1)
+    int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr, float mscale = 1.0f,
+    int vision_start = -1, int vision_length = -1)
 {
     if (2 * tid >= rot_embed_dim)
     {
         return;
     }
-    auto const coef = rotary_embedding_coefficient(
-        inv_freq_cache, 2 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 2 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
     q = rotary_embedding_transform(q, coef);
     k = rotary_embedding_transform(k, coef);
 }
 
 inline __device__ void apply_rotary_embedding(float4& q, int tid, int rot_embed_dim, float base, float scale,
-    int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1,
-    int vision_length = -1)
+    int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr, float mscale = 1.0f,
+    int vision_start = -1, int vision_length = -1)
 {
     if (4 * tid >= rot_embed_dim)
     {
@@ -2717,17 +2729,17 @@ inline __device__ void apply_rotary_embedding(float4& q, int tid, int rot_embed_
     }
 
     Float4_& q_ = *reinterpret_cast<Float4_*>(&q);
-    auto const coef0 = rotary_embedding_coefficient(
-        inv_freq_cache, 4 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef0 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 4 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
     q_.x = rotary_embedding_transform(q_.x, coef0);
-    auto const coef1 = rotary_embedding_coefficient(
-        inv_freq_cache, 4 * tid + 2, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef1 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 4 * tid + 2, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q_.y = rotary_embedding_transform(q_.y, coef1);
 }
 
 inline __device__ void apply_rotary_embedding(float4& q, float4& k, int tid, int rot_embed_dim, float base, float scale,
-    int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1,
-    int vision_length = -1)
+    int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr, float mscale = 1.0f,
+    int vision_start = -1, int vision_length = -1)
 {
     if (4 * tid >= rot_embed_dim)
     {
@@ -2736,19 +2748,19 @@ inline __device__ void apply_rotary_embedding(float4& q, float4& k, int tid, int
 
     Float4_& q_ = *reinterpret_cast<Float4_*>(&q);
     Float4_& k_ = *reinterpret_cast<Float4_*>(&k);
-    auto const coef0 = rotary_embedding_coefficient(
-        inv_freq_cache, 4 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef0 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 4 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
     q_.x = rotary_embedding_transform(q_.x, coef0);
     k_.x = rotary_embedding_transform(k_.x, coef0);
-    auto const coef1 = rotary_embedding_coefficient(
-        inv_freq_cache, 4 * tid + 2, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef1 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 4 * tid + 2, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q_.y = rotary_embedding_transform(q_.y, coef1);
     k_.y = rotary_embedding_transform(k_.y, coef1);
 }
 
 inline __device__ void apply_rotary_embedding(Float8_& q, Float8_& k, int tid, int rot_embed_dim, float base,
-    float scale, int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1,
-    int vision_length = -1)
+    float scale, int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr,
+    float mscale = 1.0f, int vision_start = -1, int vision_length = -1)
 {
     if (8 * tid >= rot_embed_dim)
     {
@@ -2757,93 +2769,95 @@ inline __device__ void apply_rotary_embedding(Float8_& q, Float8_& k, int tid, i
 
     Float8_& q_ = *reinterpret_cast<Float8_*>(&q);
     Float8_& k_ = *reinterpret_cast<Float8_*>(&k);
-    auto const coef0 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef0 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
     q_.x = rotary_embedding_transform(q_.x, coef0);
     k_.x = rotary_embedding_transform(k_.x, coef0);
-    auto const coef1 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid + 2, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef1 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid + 2, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q_.y = rotary_embedding_transform(q_.y, coef1);
     k_.y = rotary_embedding_transform(k_.y, coef1);
-    auto const coef2 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid + 4, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef2 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid + 4, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q_.z = rotary_embedding_transform(q_.z, coef2);
     k_.z = rotary_embedding_transform(k_.z, coef2);
-    auto const coef3 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid + 6, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef3 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid + 6, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q_.w = rotary_embedding_transform(q_.w, coef3);
     k_.w = rotary_embedding_transform(k_.w, coef3);
 }
 
 inline __device__ void apply_rotary_embedding(uint32_t& q, int tid, int rot_embed_dim, float base, float scale,
-    int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1,
-    int vision_length = -1)
+    int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr, float mscale = 1.0f,
+    int vision_start = -1, int vision_length = -1)
 {
     if (2 * tid >= rot_embed_dim)
     {
         return;
     }
-    auto const coef = rotary_embedding_coefficient(
-        inv_freq_cache, 2 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 2 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
     q = rotary_embedding_transform(q, coef);
 }
 
 inline __device__ void apply_rotary_embedding(uint32_t& q, uint32_t& k, int tid, int rot_embed_dim, float base,
-    float scale, int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1,
-    int vision_length = -1)
+    float scale, int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr,
+    float mscale = 1.0f, int vision_start = -1, int vision_length = -1)
 {
     if (2 * tid >= rot_embed_dim)
     {
         return;
     }
-    auto const coef = rotary_embedding_coefficient(
-        inv_freq_cache, 2 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 2 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
     q = rotary_embedding_transform(q, coef);
     k = rotary_embedding_transform(k, coef);
 }
 
 inline __device__ void apply_rotary_embedding(half2& q, int tid, int rot_embed_dim, float base, float scale, int t_step,
-    float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1, int vision_length = -1)
+    float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr, float mscale = 1.0f,
+    int vision_start = -1, int vision_length = -1)
 {
     return apply_rotary_embedding(*reinterpret_cast<uint32_t*>(&q), tid, rot_embed_dim, base, scale, mscale,
-        inv_freq_cache, t_step, vision_start, vision_length);
+        inv_freq_cache, cos_sin_cache, t_step, vision_start, vision_length);
 }
 
 inline __device__ void apply_rotary_embedding(half2& q, half2& k, int tid, int rot_embed_dim, float base, float scale,
-    int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1,
-    int vision_length = -1)
+    int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr, float mscale = 1.0f,
+    int vision_start = -1, int vision_length = -1)
 {
     return apply_rotary_embedding(*reinterpret_cast<uint32_t*>(&q), *reinterpret_cast<uint32_t*>(&k), tid,
-        rot_embed_dim, base, scale, mscale, inv_freq_cache, t_step, vision_start, vision_length);
+        rot_embed_dim, base, scale, mscale, inv_freq_cache, cos_sin_cache, t_step, vision_start, vision_length);
 }
 
 inline __device__ void apply_rotary_embedding(uint2& q, int tid, int rot_embed_dim, float base, float scale, int t_step,
-    float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1, int vision_length = -1)
+    float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr, float mscale = 1.0f,
+    int vision_start = -1, int vision_length = -1)
 {
     if (4 * tid >= rot_embed_dim)
     {
         return;
     }
-    auto const coef0 = rotary_embedding_coefficient(
-        inv_freq_cache, 4 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef0 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 4 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
     q.x = rotary_embedding_transform(q.x, coef0);
-    auto const coef1 = rotary_embedding_coefficient(
-        inv_freq_cache, 4 * tid + 2, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef1 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 4 * tid + 2, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q.y = rotary_embedding_transform(q.y, coef1);
 }
 
 inline __device__ void apply_rotary_embedding(uint2& q, uint2& k, int tid, int rot_embed_dim, float base, float scale,
-    int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1,
-    int vision_length = -1)
+    int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr, float mscale = 1.0f,
+    int vision_start = -1, int vision_length = -1)
 {
     if (4 * tid >= rot_embed_dim)
     {
         return;
     }
-    float2 coef0 = rotary_embedding_coefficient(
-        inv_freq_cache, 4 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
-    float2 coef1 = rotary_embedding_coefficient(
-        inv_freq_cache, 4 * tid + 2, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    float2 coef0 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 4 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
+    float2 coef1 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 4 * tid + 2, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
 
     q.x = rotary_embedding_transform(q.x, coef0);
     k.x = rotary_embedding_transform(k.x, coef0);
@@ -2852,108 +2866,109 @@ inline __device__ void apply_rotary_embedding(uint2& q, uint2& k, int tid, int r
 }
 
 inline __device__ void apply_rotary_embedding(uint4& q, int tid, int rot_embed_dim, float base, float scale, int t_step,
-    float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1, int vision_length = -1)
+    float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr, float mscale = 1.0f,
+    int vision_start = -1, int vision_length = -1)
 {
     if (8 * tid >= rot_embed_dim)
     {
         return;
     }
-    auto const coef0 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef0 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
     q.x = rotary_embedding_transform(q.x, coef0);
-    auto const coef1 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid + 2, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef1 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid + 2, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q.y = rotary_embedding_transform(q.y, coef1);
-    auto const coef2 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid + 4, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef2 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid + 4, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q.z = rotary_embedding_transform(q.z, coef2);
-    auto const coef3 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid + 6, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef3 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid + 6, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q.w = rotary_embedding_transform(q.w, coef3);
 }
 
 inline __device__ void apply_rotary_embedding(uint4& q, uint4& k, int tid, int rot_embed_dim, float base, float scale,
-    int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1,
-    int vision_length = -1)
+    int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr, float mscale = 1.0f,
+    int vision_start = -1, int vision_length = -1)
 {
     if (8 * tid >= rot_embed_dim)
     {
         return;
     }
-    auto const coef0 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef0 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
     q.x = rotary_embedding_transform(q.x, coef0);
     k.x = rotary_embedding_transform(k.x, coef0);
-    auto const coef1 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid + 2, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef1 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid + 2, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q.y = rotary_embedding_transform(q.y, coef1);
     k.y = rotary_embedding_transform(k.y, coef1);
-    auto const coef2 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid + 4, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef2 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid + 4, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q.z = rotary_embedding_transform(q.z, coef2);
     k.z = rotary_embedding_transform(k.z, coef2);
-    auto const coef3 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid + 6, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef3 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid + 6, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q.w = rotary_embedding_transform(q.w, coef3);
     k.w = rotary_embedding_transform(k.w, coef3);
 }
 
 #ifdef ENABLE_BF16
 inline __device__ void apply_rotary_embedding(__nv_bfloat162& q, int tid, int rot_embed_dim, float base, float scale,
-    int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1,
-    int vision_length = -1)
-{
-    if (2 * tid >= rot_embed_dim)
-    {
-        return;
-    }
-    auto const coef = rotary_embedding_coefficient(
-        inv_freq_cache, 2 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
-    q = rotary_embedding_transform(q, coef);
-}
-
-inline __device__ void apply_rotary_embedding(__nv_bfloat162& q, __nv_bfloat162& k, int tid, int rot_embed_dim,
-    float base, float scale, int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f,
+    int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr, float mscale = 1.0f,
     int vision_start = -1, int vision_length = -1)
 {
     if (2 * tid >= rot_embed_dim)
     {
         return;
     }
-    auto const coef = rotary_embedding_coefficient(
-        inv_freq_cache, 2 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 2 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
+    q = rotary_embedding_transform(q, coef);
+}
+
+inline __device__ void apply_rotary_embedding(__nv_bfloat162& q, __nv_bfloat162& k, int tid, int rot_embed_dim,
+    float base, float scale, int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr,
+    float mscale = 1.0f, int vision_start = -1, int vision_length = -1)
+{
+    if (2 * tid >= rot_embed_dim)
+    {
+        return;
+    }
+    auto const coef = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 2 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
     q = rotary_embedding_transform(q, coef);
     k = rotary_embedding_transform(k, coef);
 }
 
 inline __device__ void apply_rotary_embedding(bf16_4_t& q, int tid, int rot_embed_dim, float base, float scale,
-    int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1,
-    int vision_length = -1)
+    int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr, float mscale = 1.0f,
+    int vision_start = -1, int vision_length = -1)
 {
     if (4 * tid >= rot_embed_dim)
     {
         return;
     }
-    auto const coef0 = rotary_embedding_coefficient(
-        inv_freq_cache, 4 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef0 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 4 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
     q.x = rotary_embedding_transform(q.x, coef0);
-    auto const coef1 = rotary_embedding_coefficient(
-        inv_freq_cache, 4 * tid + 2, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef1 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 4 * tid + 2, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q.y = rotary_embedding_transform(q.y, coef1);
 }
 
 inline __device__ void apply_rotary_embedding(bf16_4_t& q, bf16_4_t& k, int tid, int rot_embed_dim, float base,
-    float scale, int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1,
-    int vision_length = -1)
+    float scale, int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr,
+    float mscale = 1.0f, int vision_start = -1, int vision_length = -1)
 {
     if (4 * tid >= rot_embed_dim)
     {
         return;
     }
-    float2 coef0 = rotary_embedding_coefficient(
-        inv_freq_cache, 4 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
-    float2 coef1 = rotary_embedding_coefficient(
-        inv_freq_cache, 4 * tid + 2, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    float2 coef0 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 4 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
+    float2 coef1 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 4 * tid + 2, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
     q.x = rotary_embedding_transform(q.x, coef0);
     k.x = rotary_embedding_transform(k.x, coef0);
     q.y = rotary_embedding_transform(q.y, coef1);
@@ -2961,49 +2976,49 @@ inline __device__ void apply_rotary_embedding(bf16_4_t& q, bf16_4_t& k, int tid,
 }
 
 inline __device__ void apply_rotary_embedding(bf16_8_t& q, int tid, int rot_embed_dim, float base, float scale,
-    int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1,
-    int vision_length = -1)
+    int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr, float mscale = 1.0f,
+    int vision_start = -1, int vision_length = -1)
 {
     if (8 * tid >= rot_embed_dim)
     {
         return;
     }
-    auto const coef0 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef0 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
     q.x = rotary_embedding_transform(q.x, coef0);
-    auto const coef1 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid + 2, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef1 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid + 2, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q.y = rotary_embedding_transform(q.y, coef1);
-    auto const coef2 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid + 4, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef2 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid + 4, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q.z = rotary_embedding_transform(q.z, coef2);
-    auto const coef3 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid + 6, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef3 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid + 6, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q.w = rotary_embedding_transform(q.w, coef3);
 }
 
 inline __device__ void apply_rotary_embedding(bf16_8_t& q, bf16_8_t& k, int tid, int rot_embed_dim, float base,
-    float scale, int t_step, float const* inv_freq_cache = nullptr, float mscale = 1.0f, int vision_start = -1,
-    int vision_length = -1)
+    float scale, int t_step, float const* inv_freq_cache = nullptr, float2 const* cos_sin_cache = nullptr,
+    float mscale = 1.0f, int vision_start = -1, int vision_length = -1)
 {
     if (8 * tid >= rot_embed_dim)
     {
         return;
     }
-    auto const coef0 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef0 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid, rot_embed_dim, base, scale,
+        mscale, t_step, vision_start, vision_length);
     q.x = rotary_embedding_transform(q.x, coef0);
     k.x = rotary_embedding_transform(k.x, coef0);
-    auto const coef1 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid + 2, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef1 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid + 2, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q.y = rotary_embedding_transform(q.y, coef1);
     k.y = rotary_embedding_transform(k.y, coef1);
-    auto const coef2 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid + 4, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef2 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid + 4, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q.z = rotary_embedding_transform(q.z, coef2);
     k.z = rotary_embedding_transform(k.z, coef2);
-    auto const coef3 = rotary_embedding_coefficient(
-        inv_freq_cache, 8 * tid + 6, rot_embed_dim, base, scale, mscale, t_step, vision_start, vision_length);
+    auto const coef3 = rotary_embedding_coefficient(inv_freq_cache, cos_sin_cache, 8 * tid + 6, rot_embed_dim, base,
+        scale, mscale, t_step, vision_start, vision_length);
     q.w = rotary_embedding_transform(q.w, coef3);
     k.w = rotary_embedding_transform(k.w, coef3);
 }
@@ -3431,24 +3446,24 @@ inline __device__ void convert_from_fp8(float* v, const __nv_fp8_e4m3 u)
 
 inline __device__ void convert_from_fp8(float2* v, const fp8_2_t u)
 {
-    v[0] = float2(u);
+    v[0] = fp8x2_to_float2(u);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 inline __device__ void convert_from_fp8(float4* v, const fp8_4_t u)
 {
-    v[0] = float4(u);
+    v[0] = fp8x4_to_float4(u);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 inline __device__ void convert_from_fp8(Float8_* v, const fp8_8_t u)
 {
-    v[0].x = float2(u.x);
-    v[0].y = float2(u.y);
-    v[0].z = float2(u.z);
-    v[0].w = float2(u.w);
+    v[0].x = fp8x2_to_float2(u.x);
+    v[0].y = fp8x2_to_float2(u.y);
+    v[0].z = fp8x2_to_float2(u.z);
+    v[0].w = fp8x2_to_float2(u.w);
 }
 #endif // ENALBE_FP8
 
@@ -4247,4 +4262,5 @@ __device__ __host__ constexpr inline T const& const_max(T const& a, T const& b)
 
 } // namespace mmha
 } // namespace kernels
-} // namespace tensorrt_llm
+
+TRTLLM_NAMESPACE_END

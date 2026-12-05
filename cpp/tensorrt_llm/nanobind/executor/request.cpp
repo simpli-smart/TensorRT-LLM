@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,26 +16,28 @@
  */
 
 #include "request.h"
-#include "tensorrt_llm/common/assert.h"
-#include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/executor/executor.h"
 #include "tensorrt_llm/executor/serializeUtils.h"
 #include "tensorrt_llm/executor/tensor.h"
 #include "tensorrt_llm/executor/types.h"
 #include "tensorrt_llm/nanobind/common/customCasters.h"
-#include "tensorrt_llm/runtime/cudaStream.h"
+#include "tensorrt_llm/nanobind/common/tokenIds.h"
 
 #include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
 #include <nanobind/stl/chrono.h>
+#include <nanobind/stl/function.h>
 #include <nanobind/stl/list.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
-#include <sstream>
 
+#include <cstring>
+#include <memory>
 #include <optional>
+#include <sstream>
 #include <vector>
 
 namespace nb = nanobind;
@@ -75,12 +77,12 @@ void initRequestBindings(nb::module_& m)
         return nb::make_tuple(self.getBeamWidth(), self.getTopK(), self.getTopP(), self.getTopPMin(),
             self.getTopPResetIds(), self.getTopPDecay(), self.getSeed(), self.getTemperature(), self.getMinTokens(),
             self.getBeamSearchDiversityRate(), self.getRepetitionPenalty(), self.getPresencePenalty(),
-            self.getFrequencyPenalty(), self.getLengthPenalty(), self.getEarlyStopping(), self.getNoRepeatNgramSize(),
-            self.getNumReturnSequences(), self.getMinP(), self.getBeamWidthArray());
+            self.getFrequencyPenalty(), self.getPromptIgnoreLength(), self.getLengthPenalty(), self.getEarlyStopping(),
+            self.getNoRepeatNgramSize(), self.getNumReturnSequences(), self.getMinP(), self.getBeamWidthArray());
     };
     auto samplingConfigSetstate = [](tle::SamplingConfig& samplingConfig, nb::tuple const& state)
     {
-        if (state.size() != 19)
+        if (state.size() != 20)
         {
             throw std::runtime_error("Invalid SamplingConfig state!");
         }
@@ -97,12 +99,13 @@ void initRequestBindings(nb::module_& m)
             nb::cast<std::optional<FloatType>>(state[10]),                        // RepetitionPenalty
             nb::cast<std::optional<FloatType>>(state[11]),                        // PresencePenalty
             nb::cast<std::optional<FloatType>>(state[12]),                        // FrequencyPenalty
-            nb::cast<std::optional<FloatType>>(state[13]),                        // LengthPenalty
-            nb::cast<std::optional<SizeType32>>(state[14]),                       // EarlyStopping
-            nb::cast<std::optional<SizeType32>>(state[15]),                       // NoRepeatNgramSize
-            nb::cast<std::optional<SizeType32>>(state[16]),                       // NumReturnSequences
-            nb::cast<std::optional<FloatType>>(state[17]),                        // MinP
-            nb::cast<std::optional<std::vector<SizeType32>>>(state[18])           // BeamWidthArray
+            nb::cast<std::optional<SizeType32>>(state[13]),                       // PromptIgnoreLength
+            nb::cast<std::optional<FloatType>>(state[14]),                        // LengthPenalty
+            nb::cast<std::optional<SizeType32>>(state[15]),                       // EarlyStopping
+            nb::cast<std::optional<SizeType32>>(state[16]),                       // NoRepeatNgramSize
+            nb::cast<std::optional<SizeType32>>(state[17]),                       // NumReturnSequences
+            nb::cast<std::optional<FloatType>>(state[18]),                        // MinP
+            nb::cast<std::optional<std::vector<SizeType32>>>(state[19])           // BeamWidthArray
         );
     };
     nb::class_<tle::SamplingConfig>(m, "SamplingConfig")
@@ -119,6 +122,7 @@ void initRequestBindings(nb::module_& m)
                  std::optional<tle::FloatType> const&,              // repetitionPenalty
                  std::optional<tle::FloatType> const&,              // presencePenalty
                  std::optional<tle::FloatType> const&,              // frequencyPenalty
+                 std::optional<tle::SizeType32> const&,             // promptIgnoreLength
                  std::optional<tle::FloatType> const&,              // lengthPenalty
                  std::optional<tle::SizeType32> const&,             // earlyStopping
                  std::optional<tle::SizeType32> const&,             // noRepeatNgramSize
@@ -141,12 +145,17 @@ void initRequestBindings(nb::module_& m)
             nb::arg("repetition_penalty") = nb::none(),
             nb::arg("presence_penalty") = nb::none(),
             nb::arg("frequency_penalty") = nb::none(),
+            nb::arg("prompt_ignore_length") = nb::none(),
             nb::arg("length_penalty") = nb::none(),
             nb::arg("early_stopping") = nb::none(),
             nb::arg("no_repeat_ngram_size") = nb::none(),
             nb::arg("num_return_sequences") = nb::none(),
             nb::arg("min_p") = nb::none(),
             nb::arg("beam_width_array") = nb::none())               // clang-format on
+        // Copy constructor. LlmRequest used to take a distinct runtime::SamplingConfig built from
+        // an executor one, so callers spell `SamplingConfig(params._get_sampling_config())`; keep
+        // that form working now that both sides are the same type.
+        .def(nb::init<tle::SamplingConfig const&>(), nb::arg("sampling_config"))
         .def_prop_rw("beam_width", &tle::SamplingConfig::getBeamWidth, &tle::SamplingConfig::setBeamWidth)
         .def_prop_rw("top_k", &tle::SamplingConfig::getTopK, &tle::SamplingConfig::setTopK)
         .def_prop_rw("top_p", &tle::SamplingConfig::getTopP, &tle::SamplingConfig::setTopP)
@@ -164,6 +173,8 @@ void initRequestBindings(nb::module_& m)
             [](tle::SamplingConfig& self, std::optional<FloatType> v) { self.setPresencePenalty(v); })
         .def_prop_rw(
             "frequency_penalty", &tle::SamplingConfig::getFrequencyPenalty, &tle::SamplingConfig::setFrequencyPenalty)
+        .def_prop_rw("prompt_ignore_length", &tle::SamplingConfig::getPromptIgnoreLength,
+            &tle::SamplingConfig::setPromptIgnoreLength)
         .def_prop_rw("length_penalty", &tle::SamplingConfig::getLengthPenalty, &tle::SamplingConfig::setLengthPenalty)
         .def_prop_rw("early_stopping", &tle::SamplingConfig::getEarlyStopping, &tle::SamplingConfig::setEarlyStopping)
         .def_prop_rw("no_repeat_ngram_size", &tle::SamplingConfig::getNoRepeatNgramSize,
@@ -236,48 +247,6 @@ void initRequestBindings(nb::module_& m)
         .def("__getstate__", outputConfigGetstate)
         .def("__setstate__", outputConfigSetstate);
 
-    auto externalDraftTokensConfigGetstate = [](tle::ExternalDraftTokensConfig const& self)
-    { return nb::make_tuple(self.getTokens(), self.getLogits(), self.getAcceptanceThreshold()); };
-    auto externalDraftTokensConfigSetstate
-        = [](tle::ExternalDraftTokensConfig& externalDraftTokensConfig, nb::tuple const& state)
-    {
-        if (state.size() != 3)
-        {
-            throw std::runtime_error("Invalid ExternalDraftTokensConfig state!");
-        }
-        new (&externalDraftTokensConfig) tle::ExternalDraftTokensConfig(nb::cast<VecTokens>(state[0]),
-            nb::cast<std::optional<Tensor>>(state[1]), nb::cast<std::optional<FloatType>>(state[2]));
-    };
-    nb::class_<tle::ExternalDraftTokensConfig>(m, "ExternalDraftTokensConfig")
-        .def(nb::init<VecTokens, std::optional<Tensor>, std::optional<FloatType> const&, std::optional<bool>>(),
-            nb::arg("tokens"), nb::arg("logits") = nb::none(), nb::arg("acceptance_threshold") = nb::none(),
-            nb::arg("fast_logits") = nb::none())
-        .def_prop_ro("tokens", &tle::ExternalDraftTokensConfig::getTokens)
-        .def_prop_ro("logits", &tle::ExternalDraftTokensConfig::getLogits)
-        .def_prop_ro("acceptance_threshold", &tle::ExternalDraftTokensConfig::getAcceptanceThreshold)
-        .def("__getstate__", externalDraftTokensConfigGetstate)
-        .def("__setstate__", externalDraftTokensConfigSetstate)
-        .def_prop_ro("fast_logits", &tle::ExternalDraftTokensConfig::getFastLogits);
-
-    auto promptTuningConfigGetstate = [](tle::PromptTuningConfig const& self)
-    { return nb::make_tuple(self.getEmbeddingTable(), self.getInputTokenExtraIds()); };
-    auto promptTuningConfigSetstate = [](tle::PromptTuningConfig& promptTuningConfig, nb::tuple const& state)
-    {
-        if (state.size() != 2)
-        {
-            throw std::runtime_error("Invalid PromptTuningConfig state!");
-        }
-        new (&promptTuningConfig)
-            tle::PromptTuningConfig(nb::cast<Tensor>(state[0]), nb::cast<std::optional<VecTokenExtraIds>>(state[1]));
-    };
-    nb::class_<tle::PromptTuningConfig>(m, "PromptTuningConfig")
-        .def(nb::init<Tensor, std::optional<VecTokenExtraIds>>(), nb::arg("embedding_table"),
-            nb::arg("input_token_extra_ids") = nb::none())
-        .def_prop_ro("embedding_table", &tle::PromptTuningConfig::getEmbeddingTable)
-        .def_prop_ro("input_token_extra_ids", &tle::PromptTuningConfig::getInputTokenExtraIds)
-        .def("__getstate__", promptTuningConfigGetstate)
-        .def("__setstate__", promptTuningConfigSetstate);
-
     auto loraConfigGetstate = [](tle::LoraConfig const& self)
     { return nb::make_tuple(self.getTaskId(), self.getWeights(), self.getConfig()); };
     auto loraConfigSetstate = [](tle::LoraConfig& loraConfig, nb::tuple const& state)
@@ -299,22 +268,42 @@ void initRequestBindings(nb::module_& m)
         .def("__setstate__", loraConfigSetstate);
 
     auto multimodalInputGetstate = [](tle::MultimodalInput const& self)
-    { return nb::make_tuple(self.getMultimodalHashes(), self.getMultimodalPositions(), self.getMultimodalLengths()); };
+    {
+        return nb::make_tuple(self.getMultimodalHashes(), self.getMultimodalPositions(), self.getMultimodalLengths(),
+            self.getMultimodalUuids(), self.getMultimodalItemRunCuOffsets(), self.getMultimodalRunPositions(),
+            self.getMultimodalRunLengths());
+    };
     auto multimodalInputSetstate = [](tle::MultimodalInput& multimodalInput, nb::tuple const& state)
     {
-        if (state.size() != 3)
+        if (state.size() != 4 && state.size() != 7)
         {
             throw std::runtime_error("Invalid MultimodalInput state!");
         }
+        auto multimodalItemRunCuOffsets = state.size() == 7 ? nb::cast<std::optional<std::vector<SizeType32>>>(state[4])
+                                                            : std::optional<std::vector<SizeType32>>(std::nullopt);
+        auto multimodalRunPositions = state.size() == 7 ? nb::cast<std::optional<std::vector<SizeType32>>>(state[5])
+                                                        : std::optional<std::vector<SizeType32>>(std::nullopt);
+        auto multimodalRunLengths = state.size() == 7 ? nb::cast<std::optional<std::vector<SizeType32>>>(state[6])
+                                                      : std::optional<std::vector<SizeType32>>(std::nullopt);
         new (&multimodalInput) tle::MultimodalInput(nb::cast<std::vector<std::vector<SizeType32>>>(state[0]),
-            nb::cast<std::vector<SizeType32>>(state[1]), nb::cast<std::vector<SizeType32>>(state[2]));
+            nb::cast<std::vector<SizeType32>>(state[1]), nb::cast<std::vector<SizeType32>>(state[2]),
+            nb::cast<std::optional<std::vector<std::optional<std::string>>>>(state[3]),
+            std::move(multimodalItemRunCuOffsets), std::move(multimodalRunPositions), std::move(multimodalRunLengths));
     };
     nb::class_<tle::MultimodalInput>(m, "MultimodalInput")
-        .def(nb::init<std::vector<std::vector<SizeType32>>, std::vector<SizeType32>, std::vector<SizeType32>>(),
-            nb::arg("multimodal_hashes"), nb::arg("multimodal_positions"), nb::arg("multimodal_lengths"))
+        .def(nb::init<std::vector<std::vector<SizeType32>>, std::vector<SizeType32>, std::vector<SizeType32>,
+                 std::optional<std::vector<std::optional<std::string>>>, std::optional<std::vector<SizeType32>>,
+                 std::optional<std::vector<SizeType32>>, std::optional<std::vector<SizeType32>>>(),
+            nb::arg("multimodal_hashes"), nb::arg("multimodal_positions"), nb::arg("multimodal_lengths"),
+            nb::arg("multimodal_uuids") = nb::none(), nb::arg("multimodal_item_run_cu_offsets") = nb::none(),
+            nb::arg("multimodal_run_positions") = nb::none(), nb::arg("multimodal_run_lengths") = nb::none())
         .def_prop_ro("multimodal_hashes", &tle::MultimodalInput::getMultimodalHashes)
         .def_prop_ro("multimodal_positions", &tle::MultimodalInput::getMultimodalPositions)
         .def_prop_ro("multimodal_lengths", &tle::MultimodalInput::getMultimodalLengths)
+        .def_prop_ro("multimodal_uuids", &tle::MultimodalInput::getMultimodalUuids)
+        .def_prop_ro("multimodal_item_run_cu_offsets", &tle::MultimodalInput::getMultimodalItemRunCuOffsets)
+        .def_prop_ro("multimodal_run_positions", &tle::MultimodalInput::getMultimodalRunPositions)
+        .def_prop_ro("multimodal_run_lengths", &tle::MultimodalInput::getMultimodalRunLengths)
         .def("__getstate__", multimodalInputGetstate)
         .def("__setstate__", multimodalInputSetstate);
 
@@ -393,7 +382,7 @@ void initRequestBindings(nb::module_& m)
         new (&kvCacheRetentionConfig) tle::KvCacheRetentionConfig(
             nb::cast<std::vector<tle::KvCacheRetentionConfig::TokenRangeRetentionConfig>>(state[0]),
             nb::cast<tle::RetentionPriority>(state[1]), nb::cast<std::optional<std::chrono::milliseconds>>(state[2]),
-            nb::cast<tle::KvCacheTransferMode>(state[3]), nb::cast<std::optional<std::string>>(state[4]));
+            nb::cast<tle::KvCacheTransferMode>(state[3]), nb::cast<std::string>(state[4]));
     };
 
     auto kvCacheRetentionConfig = nb::class_<tle::KvCacheRetentionConfig>(m, "KvCacheRetentionConfig");
@@ -402,7 +391,8 @@ void initRequestBindings(nb::module_& m)
         kvCacheRetentionConfig, "TokenRangeRetentionConfig")
         .def(nb::init<SizeType32, std::optional<SizeType32>, tle::RetentionPriority,
                  std::optional<std::chrono::milliseconds>>(),
-            nb::arg("token_start"), nb::arg("token_end"), nb::arg("priority"), nb::arg("duration_ms") = nb::none())
+            nb::arg("token_start"), nb::arg("token_end").none(), nb::arg("priority"),
+            nb::arg("duration_ms") = nb::none())
         .def_rw("token_start", &tle::KvCacheRetentionConfig::TokenRangeRetentionConfig::tokenStart)
         .def_rw("token_end", &tle::KvCacheRetentionConfig::TokenRangeRetentionConfig::tokenEnd)
         .def_rw("priority", &tle::KvCacheRetentionConfig::TokenRangeRetentionConfig::priority)
@@ -416,11 +406,11 @@ void initRequestBindings(nb::module_& m)
     // TokenRangeRetentionPriority bindings have been defined.
     kvCacheRetentionConfig
         .def(nb::init<std::vector<tle::KvCacheRetentionConfig::TokenRangeRetentionConfig>, tle::RetentionPriority,
-                 std::optional<std::chrono::milliseconds>, tle::KvCacheTransferMode, std::optional<std::string>>(),
+                 std::optional<std::chrono::milliseconds>, tle::KvCacheTransferMode, std::string>(),
             nb::arg("token_range_retention_configs"),
             nb::arg("decode_retention_priority") = tle::KvCacheRetentionConfig::kDefaultRetentionPriority,
             nb::arg("decode_duration_ms") = nb::none(), nb::arg("transfer_mode") = tle::KvCacheTransferMode::DRAM,
-            nb::arg("directory") = nb::none())
+            nb::arg("directory") = "")
         .def_prop_ro("token_range_retention_configs", &tle::KvCacheRetentionConfig::getTokenRangeRetentionConfigs)
         .def_prop_ro("decode_retention_priority", &tle::KvCacheRetentionConfig::getDecodeRetentionPriority)
         .def_prop_ro("decode_duration_ms", &tle::KvCacheRetentionConfig::getDecodeDurationMs)
@@ -436,14 +426,16 @@ void initRequestBindings(nb::module_& m)
         {
             auto serializedState = self.getSerializedState();
             return nb::make_tuple(self.getFirstGenTokens(), self.getReqId(),
-                nb::bytes(serializedState.data(), serializedState.size()), self.getDraftTokens());
+                nb::bytes(serializedState.data(), serializedState.size()), self.getDraftTokens(), self.getCtxDpRank(),
+                self.getDisaggInfoEndpoint());
         }
-        return nb::make_tuple(self.getFirstGenTokens(), self.getReqId(), nb::none(), self.getDraftTokens());
+        return nb::make_tuple(self.getFirstGenTokens(), self.getReqId(), nb::none(), self.getDraftTokens(),
+            self.getCtxDpRank(), self.getDisaggInfoEndpoint());
     };
 
     auto ContextPhaseParamsSetState = [](tle::ContextPhaseParams& contextPhaseParams, nb::tuple const& state)
     {
-        if (state.size() != 4)
+        if (state.size() != 6)
         {
             throw std::runtime_error("Invalid ContextPhaseParams state!");
         }
@@ -454,13 +446,15 @@ void initRequestBindings(nb::module_& m)
             new (&contextPhaseParams) tle::ContextPhaseParams(nb::cast<VecTokens>(state[0]),
                 nb::cast<tle::ContextPhaseParams::RequestIdType>(state[1]),
                 std::vector<char>(opaque_state_str_view.begin(), opaque_state_str_view.end()),
-                nb::cast<std::optional<VecTokens>>(state[3]));
+                nb::cast<std::optional<VecTokens>>(state[3]), nb::cast<std::optional<SizeType32>>(state[4]),
+                nb::cast<std::optional<std::string>>(state[5]));
         }
         else
         {
             new (&contextPhaseParams) tle::ContextPhaseParams(nb::cast<VecTokens>(state[0]),
                 nb::cast<tle::ContextPhaseParams::RequestIdType>(state[1]),
-                nb::cast<std::optional<VecTokens>>(state[3]));
+                nb::cast<std::optional<VecTokens>>(state[3]), nb::cast<std::optional<SizeType32>>(state[4]),
+                nb::cast<std::optional<std::string>>(state[5]));
         }
     };
 
@@ -469,25 +463,35 @@ void initRequestBindings(nb::module_& m)
             "__init__",
             [](tle::ContextPhaseParams& self, VecTokens const& first_gen_tokens,
                 tle::ContextPhaseParams::RequestIdType req_id, std::optional<nb::bytes> const& opaque_state,
-                std::optional<VecTokens> const& draft_tokens)
+                std::optional<VecTokens> const& draft_tokens, std::optional<SizeType32> const& ctx_dp_rank,
+                std::optional<std::string> const& disagg_info_endpoint)
             {
                 if (opaque_state)
                 {
                     auto opaque_state_str_view
                         = std::string_view(opaque_state.value().c_str(), opaque_state.value().size());
                     new (&self) tle::ContextPhaseParams(first_gen_tokens, req_id,
-                        std::vector<char>(opaque_state_str_view.begin(), opaque_state_str_view.end()), draft_tokens);
+                        std::vector<char>(opaque_state_str_view.begin(), opaque_state_str_view.end()), draft_tokens,
+                        ctx_dp_rank, disagg_info_endpoint);
                 }
                 else
                 {
-                    new (&self) tle::ContextPhaseParams(first_gen_tokens, req_id, draft_tokens);
+                    new (&self) tle::ContextPhaseParams(
+                        first_gen_tokens, req_id, draft_tokens, ctx_dp_rank, disagg_info_endpoint);
                 }
             },
             nb::arg("first_gen_tokens"), nb::arg("req_id"), nb::arg("opaque_state").none(),
-            nb::arg("draft_tokens").none())
-        .def_prop_ro("first_gen_tokens", [](tle::ContextPhaseParams const& self) { return self.getFirstGenTokens(); })
-        .def_prop_ro("draft_tokens", [](tle::ContextPhaseParams const& self) { return self.getDraftTokens(); })
-        .def_prop_ro("req_id", &tle::ContextPhaseParams::getReqId)
+            nb::arg("draft_tokens").none(), nb::arg("ctx_dp_rank").none(), nb::arg("disagg_info_endpoint").none())
+        .def_prop_rw(
+            "first_gen_tokens", [](tle::ContextPhaseParams const& self) { return self.getFirstGenTokens(); },
+            [](tle::ContextPhaseParams& self, VecTokens const& tokens) { self.setFirstGenTokens(tokens); })
+        .def_prop_rw(
+            "draft_tokens", [](tle::ContextPhaseParams const& self) { return self.getDraftTokens(); },
+            [](tle::ContextPhaseParams& self, std::optional<VecTokens> const& tokens) { self.setDraftTokens(tokens); })
+        .def_prop_rw("req_id", &tle::ContextPhaseParams::getReqId, &tle::ContextPhaseParams::setReqId)
+        .def_prop_rw("ctx_dp_rank", &tle::ContextPhaseParams::getCtxDpRank, &tle::ContextPhaseParams::setCtxDpRank)
+        .def_prop_rw("disagg_info_endpoint", &tle::ContextPhaseParams::getDisaggInfoEndpoint,
+            &tle::ContextPhaseParams::setDisaggInfoEndpoint)
         .def_prop_ro("opaque_state",
             [](tle::ContextPhaseParams const& self)
             {
@@ -501,34 +505,6 @@ void initRequestBindings(nb::module_& m)
             })
         .def("__getstate__", ContextPhaseParamsGetState)
         .def("__setstate__", ContextPhaseParamsSetState);
-
-    auto EagleDecodingConfigGetstate = [](tle::EagleConfig const& self)
-    {
-        return nb::make_tuple(self.getEagleChoices(), self.isGreedySampling(), self.getPosteriorThreshold(),
-            self.useDynamicTree(), self.getDynamicTreeMaxTopK());
-    };
-    auto EagleDecodingConfigSetstate = [](tle::EagleConfig& self, nb::tuple const& state)
-    {
-        if (state.size() != 5)
-        {
-            throw std::runtime_error("Invalid EagleConfig state!");
-        }
-        new (&self) tle::EagleConfig(nb::cast<std::optional<tle::EagleChoices>>(state[0]), nb::cast<bool>(state[1]),
-            nb::cast<std::optional<float>>(state[2]), nb::cast<bool>(state[3]),
-            nb::cast<std::optional<SizeType32>>(state[4]));
-    };
-    nb::class_<tle::EagleConfig>(m, "EagleConfig")
-        .def(nb::init<std::optional<tle::EagleChoices>, bool, std::optional<float>, bool, std::optional<SizeType32>>(),
-            nb::arg("eagle_choices") = nb::none(), nb::arg("greedy_sampling") = true,
-            nb::arg("posterior_threshold") = nb::none(), nb::arg("use_dynamic_tree") = false,
-            nb::arg("dynamic_tree_max_topK") = nb::none())
-        .def_prop_ro("eagle_choices", &tle::EagleConfig::getEagleChoices)
-        .def_prop_ro("greedy_sampling", &tle::EagleConfig::isGreedySampling)
-        .def_prop_ro("posterior_threshold", &tle::EagleConfig::getPosteriorThreshold)
-        .def_prop_ro("use_dynamic_tree", &tle::EagleConfig::useDynamicTree)
-        .def_prop_ro("dynamic_tree_max_topK", &tle::EagleConfig::getDynamicTreeMaxTopK)
-        .def("__getstate__", EagleDecodingConfigGetstate)
-        .def("__setstate__", EagleDecodingConfigSetstate);
 
     // Guided decoding params
     auto pyGuidedDecodingParams = nb::class_<tle::GuidedDecodingParams>(m, "GuidedDecodingParams");
@@ -563,85 +539,87 @@ void initRequestBindings(nb::module_& m)
 
     auto requestGetstate = [](tle::Request const& self)
     {
-        return nb::make_tuple(self.getInputTokenIds(), self.getMaxTokens(), self.getStreaming(),
-            self.getSamplingConfig(), self.getOutputConfig(), self.getEndId(), self.getPadId(), self.getPositionIds(),
-            self.getBadWords(), self.getStopWords(), self.getEmbeddingBias(), self.getExternalDraftTokensConfig(),
-            self.getPromptTuningConfig(), self.getMultimodalInput(), self.getMultimodalEmbedding(),
-            self.getMropeConfig(), self.getLoraConfig(), self.getLookaheadConfig(), self.getKvCacheRetentionConfig(),
-            self.getLogitsPostProcessorName(), self.getLogitsPostProcessor(), self.getEncoderInputTokenIds(),
-            self.getClientId(), self.getReturnAllGeneratedTokens(), self.getPriority(), self.getRequestType(),
-            self.getContextPhaseParams(), self.getEncoderInputFeatures(), self.getEncoderOutputLength(),
-            self.getCrossAttentionMask(), self.getEagleConfig(), self.getSkipCrossAttnBlocks(),
-            self.getGuidedDecodingParams());
+        // Serialize input_token_ids as a raw int32 byte buffer instead of a Python
+        // list[int]: nanobind casts VecTokens element-by-element (a PyLong storm,
+        // ISL-proportional) on every Request pickle -- the request broadcast and the
+        // RPC IPC submit. A bytes blob is a memcpy, ~order-of-magnitude cheaper.
+        // Paired with requestSetstate.
+        auto const& inputTokenIds = self.getInputTokenIds();
+        auto inputTokenIdsBytes = nb::bytes(
+            reinterpret_cast<char const*>(inputTokenIds.data()), inputTokenIds.size() * sizeof(VecTokens::value_type));
+        return nb::make_tuple(std::move(inputTokenIdsBytes), self.getMaxTokens(), self.getStreaming(),
+            self.getSamplingConfig(), self.getOutputConfig(), self.getEndId(), self.getPositionIds(),
+            self.getBadWords(), self.getStopWords(), self.getEmbeddingBias(), self.getMultimodalInput(),
+            self.getMropeConfig(), self.getLoraConfig(), self.getKvCacheRetentionConfig(),
+            self.getEncoderInputTokenIds(), self.getClientId(), self.getReturnAllGeneratedTokens(), self.getPriority(),
+            self.getRequestType(), self.getContextPhaseParams(), self.getEncoderInputFeatures(),
+            self.getEncoderOutputLength(), self.getGuidedDecodingParams(), self.getDisaggRequestId(),
+            self.getCacheSalt());
     };
     auto requestSetstate = [](tle::Request& self, nb::tuple const& state)
     {
-        if (state.size() != 33)
+        if (state.size() != 25)
         {
             throw std::runtime_error("Invalid Request state!");
         }
-        new (&self) tle::Request(nb::cast<VecTokens>(state[0]), nb::cast<SizeType32>(state[1]),
-            nb::cast<bool>(state[2]), nb::cast<tle::SamplingConfig>(state[3]), nb::cast<tle::OutputConfig>(state[4]),
-            nb::cast<std::optional<SizeType32>>(state[5]), nb::cast<std::optional<SizeType32>>(state[6]),
-            nb::cast<std::optional<std::vector<SizeType32>>>(state[7]),
-            nb::cast<std::optional<std::list<VecTokens>>>(state[8]),
-            nb::cast<std::optional<std::list<VecTokens>>>(state[9]), nb::cast<std::optional<Tensor>>(state[10]),
-            nb::cast<std::optional<tle::ExternalDraftTokensConfig>>(state[11]),
-            nb::cast<std::optional<tle::PromptTuningConfig>>(state[12]),
-            nb::cast<std::optional<tle::MultimodalInput>>(state[13]), nb::cast<std::optional<Tensor>>(state[14]),
-            nb::cast<std::optional<tle::MropeConfig>>(state[15]), nb::cast<std::optional<tle::LoraConfig>>(state[16]),
-            nb::cast<std::optional<tle::LookaheadDecodingConfig>>(state[17]),
-            nb::cast<std::optional<tle::KvCacheRetentionConfig>>(state[18]),
-            nb::cast<std::optional<std::string>>(state[19]),
-            nb::cast<std::optional<tle::LogitsPostProcessor>>(state[20]), nb::cast<std::optional<VecTokens>>(state[21]),
-            nb::cast<std::optional<IdType>>(state[22]), nb::cast<bool>(state[23]),
-            nb::cast<tle::PriorityType>(state[24]), nb::cast<tle::RequestType>(state[25]),
-            nb::cast<std::optional<tle::ContextPhaseParams>>(state[26]),
-            nb::cast<std::optional<tle::Tensor>>(state[27]), nb::cast<std::optional<SizeType32>>(state[28]),
-            nb::cast<std::optional<tle::Tensor>>(state[29]), 1, nb::cast<std::optional<tle::EagleConfig>>(state[30]),
-            nb::cast<std::optional<tle::Tensor>>(state[31]),
-            nb::cast<std::optional<tle::GuidedDecodingParams>>(state[32]));
+        // input_token_ids is a raw int32 byte buffer (see requestGetstate).
+        auto const inputTokenIdsBytes = nb::cast<nb::bytes>(state[0]);
+        auto constexpr kTokenByteSize = sizeof(VecTokens::value_type);
+        auto const inputTokenIdsByteSize = inputTokenIdsBytes.size();
+        if (inputTokenIdsByteSize % kTokenByteSize != 0)
+        {
+            throw std::runtime_error("Invalid Request state: input_token_ids byte buffer has invalid size!");
+        }
+        VecTokens inputTokenIds(inputTokenIdsByteSize / kTokenByteSize);
+        if (inputTokenIdsByteSize > 0)
+        {
+            std::memcpy(inputTokenIds.data(), inputTokenIdsBytes.c_str(), inputTokenIdsByteSize);
+        }
+        new (&self) tle::Request(std::move(inputTokenIds), nb::cast<SizeType32>(state[1]), nb::cast<bool>(state[2]),
+            nb::cast<tle::SamplingConfig>(state[3]), nb::cast<tle::OutputConfig>(state[4]),
+            nb::cast<std::optional<SizeType32>>(state[5]), nb::cast<std::optional<std::vector<SizeType32>>>(state[6]),
+            nb::cast<std::optional<std::list<VecTokens>>>(state[7]),
+            nb::cast<std::optional<std::list<VecTokens>>>(state[8]), nb::cast<std::optional<Tensor>>(state[9]),
+            nb::cast<std::optional<tle::MultimodalInput>>(state[10]),
+            nb::cast<std::optional<tle::MropeConfig>>(state[11]), nb::cast<std::optional<tle::LoraConfig>>(state[12]),
+            nb::cast<std::optional<tle::KvCacheRetentionConfig>>(state[13]),
+            nb::cast<std::optional<VecTokens>>(state[14]), nb::cast<std::optional<IdType>>(state[15]),
+            nb::cast<bool>(state[16]), nb::cast<tle::PriorityType>(state[17]), nb::cast<tle::RequestType>(state[18]),
+            nb::cast<std::optional<tle::ContextPhaseParams>>(state[19]),
+            nb::cast<std::optional<tle::Tensor>>(state[20]), nb::cast<std::optional<SizeType32>>(state[21]),
+            nb::cast<std::optional<tle::GuidedDecodingParams>>(state[22]), std::nullopt,
+            nb::cast<std::optional<tle::IdType>>(state[23]), nb::cast<std::optional<std::string>>(state[24]));
     };
 
     nb::class_<tle::Request> request(m, "Request", nb::dynamic_attr());
     request
-        .def(nb::init<tle::VecTokens,                           // inputTokenIds
-                 tle::SizeType32,                               // maxTokens
-                 bool,                                          // streaming
-                 tle::SamplingConfig const&,                    // samplingConfig
-                 tle::OutputConfig const&,                      // outputConfig
-                 std::optional<tle::SizeType32> const&,         // endId
-                 std::optional<tle::SizeType32> const&,         // padId
-                 std::optional<std::vector<SizeType32>>,        // positionIds
-                 std::optional<std::list<tle::VecTokens>>,      // badWords
-                 std::optional<std::list<tle::VecTokens>>,      // stopWords
-                 std::optional<tle::Tensor>,                    // embeddingBias
-                 std::optional<tle::ExternalDraftTokensConfig>, // externalDraftTokensConfig
-                 std::optional<tle::PromptTuningConfig>,        // pTuningConfig
-                 std::optional<tle::MultimodalInput>,           // multimodalInput
-                 std::optional<tle::Tensor>,                    // multimodalEmbedding
-                 std::optional<tle::MropeConfig>,               // mRopeConfig
-                 std::optional<tle::LoraConfig>,                // loraConfig
-                 std::optional<tle::LookaheadDecodingConfig>,   // lookaheadConfig
-                 std::optional<tle::KvCacheRetentionConfig>,    // kvCacheRetentionConfig
-                 std::optional<std::string>,                    // logitsPostProcessorName
-                 std::optional<tle::LogitsPostProcessor>,       // logitsPostProcessor
-                 std::optional<tle::VecTokens>,                 // encoderInputTokenIds
-                 std::optional<tle::IdType>,                    // clientId
-                 bool,                                          // returnAllGeneratedTokens
-                 tle::PriorityType,                             // priority
-                 tle::RequestType,                              // type
-                 std::optional<tle::ContextPhaseParams>,        // contextPhaseParams
-                 std::optional<tle::Tensor>,                    // encoderInputFeatures
-                 std::optional<tle::SizeType32>,                // encoderOutputLength
-                 std::optional<tle::Tensor>,                    // crossAttentionMask
-                 SizeType32,                                    // numReturnSequences
-                 std::optional<tle::EagleConfig>,               // eagleConfig
-                 std::optional<tle::Tensor>,                    // skipCrossAttnBlocks
-                 std::optional<tle::GuidedDecodingParams>,      // guidedDecodingParams
-                 std::optional<tle::SizeType32>,                // languageAdapterUid
-                 std::optional<tle::MillisecondsType>           // allottedTimeMs
-                 >(),
+        .def(
+            "__init__",
+            [](tle::Request* self,
+                nb::handle input_token_ids, // list[int] or int32 ndarray
+                tle::SizeType32 max_tokens, bool streaming, tle::SamplingConfig const& sampling_config,
+                tle::OutputConfig const& output_config, std::optional<tle::SizeType32> const& end_id,
+                std::optional<std::vector<SizeType32>> position_ids, std::optional<std::list<tle::VecTokens>> bad_words,
+                std::optional<std::list<tle::VecTokens>> stop_words, std::optional<tle::Tensor> embedding_bias,
+                std::optional<tle::MultimodalInput> multimodal_input, std::optional<tle::MropeConfig> mrope_config,
+                std::optional<tle::LoraConfig> lora_config,
+                std::optional<tle::KvCacheRetentionConfig> kv_cache_retention_config,
+                std::optional<tle::VecTokens> encoder_input_token_ids, std::optional<tle::IdType> client_id,
+                bool return_all_generated_tokens, tle::PriorityType priority, tle::RequestType type,
+                std::optional<tle::ContextPhaseParams> context_phase_params,
+                std::optional<tle::Tensor> encoder_input_features, std::optional<tle::SizeType32> encoder_output_length,
+                std::optional<tle::GuidedDecodingParams> guided_decoding_params,
+                std::optional<tle::MillisecondsType> allotted_time_ms, std::optional<tle::IdType> disagg_request_id,
+                std::optional<std::string> cache_salt)
+            {
+                new (self) tle::Request(NanobindUtils::toVecTokens(input_token_ids), max_tokens, streaming,
+                    sampling_config, output_config, end_id, std::move(position_ids), std::move(bad_words),
+                    std::move(stop_words), std::move(embedding_bias), std::move(multimodal_input),
+                    std::move(mrope_config), std::move(lora_config), std::move(kv_cache_retention_config),
+                    std::move(encoder_input_token_ids), client_id, return_all_generated_tokens, priority, type,
+                    std::move(context_phase_params), std::move(encoder_input_features), encoder_output_length,
+                    std::move(guided_decoding_params), allotted_time_ms, disagg_request_id, std::move(cache_salt));
+            },
             // clang-format off
         nb::arg("input_token_ids"),
         nb::arg("max_tokens"),
@@ -650,21 +628,14 @@ void initRequestBindings(nb::module_& m)
         nb::arg("sampling_config") = tle::SamplingConfig(),
         nb::arg("output_config") = tle::OutputConfig(),
         nb::arg("end_id") = nb::none(),
-        nb::arg("pad_id") = nb::none(),
         nb::arg("position_ids") = nb::none(),
         nb::arg("bad_words") = nb::none(),
         nb::arg("stop_words") = nb::none(),
         nb::arg("embedding_bias") = nb::none(),
-        nb::arg("external_draft_tokens_config") = nb::none(),
-        nb::arg("prompt_tuning_config") = nb::none(),
         nb::arg("multimodal_input") = nb::none(),
-        nb::arg("multimodal_embedding") = nb::none(),
         nb::arg("mrope_config") = nb::none(),
         nb::arg("lora_config") = nb::none(),
-        nb::arg("lookahead_config") = nb::none(),
         nb::arg("kv_cache_retention_config") = nb::none(),
-        nb::arg("logits_post_processor_name") = nb::none(),
-        nb::arg("logits_post_processor") = nb::none(),
         nb::arg("encoder_input_token_ids") = nb::none(),
         nb::arg("client_id") = nb::none(),
         nb::arg("return_all_generated_tokens") = false,
@@ -673,40 +644,40 @@ void initRequestBindings(nb::module_& m)
         nb::arg("context_phase_params") = nb::none(),
         nb::arg("encoder_input_features") = nb::none(),
         nb::arg("encoder_output_length") = nb::none(),
-        nb::arg("cross_attention_mask") = nb::none(),
-        nb::arg("num_return_sequences") = 1,
-        nb::arg("eagle_config") = nb::none(),
-        nb::arg("skip_cross_attn_blocks") = nb::none(),
         nb::arg("guided_decoding_params") = nb::none(),
-        nb::arg("language_adapter_uid") = nb::none(),
-        nb::arg("allotted_time_ms") = nb::none()
-    )          // clang-format on
+        nb::arg("allotted_time_ms") = nb::none(),
+        nb::arg("disagg_request_id") = nb::none(),
+        nb::arg("cache_salt") = nb::none()
+    ) // clang-format on
         .def_prop_ro("input_token_ids", &tle::Request::getInputTokenIds)
+        // The prompt as an int32 numpy array that owns a copy of the tokens: one memcpy
+        // instead of the per-token PyLong conversion of input_token_ids.
+        .def("get_input_token_ids_array",
+            [](tle::Request const& self)
+            {
+                auto tokens = std::make_unique<tle::VecTokens>(self.getInputTokenIds());
+                auto* data = tokens->data();
+                size_t const size = tokens->size();
+                nb::capsule owner(tokens.get(), [](void* p) noexcept { delete static_cast<tle::VecTokens*>(p); });
+                // The capsule owns the tokens from here on.
+                tokens.release();
+                return nb::ndarray<nb::numpy, tle::TokenIdType, nb::ndim<1>, nb::c_contig>(data, {size}, owner);
+            })
+        .def_prop_ro("num_input_tokens", &tle::Request::getNumInputTokens)
         .def_prop_ro("max_tokens", &tle::Request::getMaxTokens)
         .def_prop_rw("streaming", &tle::Request::getStreaming, &tle::Request::setStreaming)
         .def_prop_rw("sampling_config", &tle::Request::getSamplingConfig, &tle::Request::setSamplingConfig)
         .def_prop_rw("output_config", &tle::Request::getOutputConfig, &tle::Request::setOutputConfig)
         .def_prop_rw("end_id", &tle::Request::getEndId, &tle::Request::setEndId)
-        .def_prop_rw("pad_id", &tle::Request::getPadId, &tle::Request::setPadId)
         .def_prop_rw("position_ids", &tle::Request::getPositionIds, &tle::Request::setPositionIds)
         .def_prop_rw("bad_words", &tle::Request::getBadWords, &tle::Request::setBadWords)
         .def_prop_rw("stop_words", &tle::Request::getStopWords, &tle::Request::setStopWords)
         .def_prop_rw("embedding_bias", &tle::Request::getEmbeddingBias, &tle::Request::setEmbeddingBias)
-        .def_prop_rw("external_draft_tokens_config", &tle::Request::getExternalDraftTokensConfig,
-            &tle::Request::setExternalDraftTokensConfig)
-        .def_prop_rw("prompt_tuning_config", &tle::Request::getPromptTuningConfig, &tle::Request::setPromptTuningConfig)
         .def_prop_rw("multimodal_input", &tle::Request::getMultimodalInput, &tle::Request::setMultimodalInput)
-        .def_prop_rw(
-            "multimodal_embedding", &tle::Request::getMultimodalEmbedding, &tle::Request::setMultimodalEmbedding)
         .def_prop_rw("mrope_config", &tle::Request::getMropeConfig, &tle::Request::setMropeConfig)
         .def_prop_rw("lora_config", &tle::Request::getLoraConfig, &tle::Request::setLoraConfig)
-        .def_prop_rw("lookahead_config", &tle::Request::getLookaheadConfig, &tle::Request::setLookaheadConfig)
         .def_prop_rw("kv_cache_retention_config", &tle::Request::getKvCacheRetentionConfig,
             &tle::Request::setKvCacheRetentionConfig)
-        .def_prop_rw("logits_post_processor_name", &tle::Request::getLogitsPostProcessorName,
-            &tle::Request::setLogitsPostProcessorName)
-        .def_prop_rw(
-            "logits_post_processor", &tle::Request::getLogitsPostProcessor, &tle::Request::setLogitsPostProcessor)
         .def_prop_rw(
             "encoder_input_token_ids", &tle::Request::getEncoderInputTokenIds, &tle::Request::setEncoderInputTokenIds)
         .def_prop_rw("client_id", &tle::Request::getClientId, &tle::Request::setClientId)
@@ -715,34 +686,28 @@ void initRequestBindings(nb::module_& m)
         .def_prop_rw("request_type", &tle::Request::getRequestType, &tle::Request::setRequestType)
         .def_prop_rw(
             "encoder_input_features", &tle::Request::getEncoderInputFeatures, &tle::Request::setEncoderInputFeatures)
-        .def_prop_rw("cross_attention_mask", &tle::Request::getCrossAttentionMask, &tle::Request::setCrossAttentionMask)
-        .def_prop_rw("eagle_config", &tle::Request::getEagleConfig, &tle::Request::setEagleConfig)
-        .def_prop_rw(
-            "skip_cross_attn_blocks", &tle::Request::getSkipCrossAttnBlocks, &tle::Request::setSkipCrossAttnBlocks)
+        .def_prop_ro("encoder_output_length", &tle::Request::getEncoderOutputLength)
         .def_prop_rw(
             "guided_decoding_params", &tle::Request::getGuidedDecodingParams, &tle::Request::setGuidedDecodingParams)
         .def_prop_rw("allotted_time_ms", &tle::Request::getAllottedTimeMs, &tle::Request::setAllottedTimeMs)
+        .def_prop_rw("cache_salt", &tle::Request::getCacheSalt, &tle::Request::setCacheSalt)
         .def_prop_rw("context_phase_params", &tle::Request::getContextPhaseParams, &tle::Request::setContextPhaseParams)
+        .def_prop_rw("disagg_request_id", &tle::Request::getDisaggRequestId, &tle::Request::setDisaggRequestId)
+        .def_prop_rw("priority", &tle::Request::getPriority, &tle::Request::setPriority)
         .def("__getstate__", requestGetstate)
         .def("__setstate__", requestSetstate);
-    request.attr("BATCHED_POST_PROCESSOR_NAME") = tle::Request::kBatchedPostProcessorName;
-
-    nb::class_<tle::SpeculativeDecodingFastLogitsInfo>(m, "SpeculativeDecodingFastLogitsInfo")
-        .def(nb::init<>())
-        .def_rw("draft_request_id", &tle::SpeculativeDecodingFastLogitsInfo::draftRequestId)
-        .def_rw("draft_participant_id", &tle::SpeculativeDecodingFastLogitsInfo::draftParticipantId)
-        .def("to_tensor", &tle::SpeculativeDecodingFastLogitsInfo::toTensor);
 
     auto requestPerfMetrics = nb::class_<tle::RequestPerfMetrics>(m, "RequestPerfMetrics");
 
     auto timingMetricsGetstate = [](tle::RequestPerfMetrics::TimingMetrics const& self)
     {
         return nb::make_tuple(self.arrivalTime, self.firstScheduledTime, self.firstTokenTime, self.lastTokenTime,
-            self.kvCacheTransferStart, self.kvCacheTransferEnd, self.kvCacheSize);
+            self.kvCacheTransferStart, self.kvCacheTransferEnd, self.kvCacheSize, self.kvCacheTransferLocalSize,
+            self.kvCacheTransferLocalDuration);
     };
     auto timingMetricsSetstate = [](tle::RequestPerfMetrics::TimingMetrics& timingMetrics, nb::tuple const& state)
     {
-        if (state.size() != 7)
+        if (state.size() < 7 || state.size() > 9)
         {
             throw std::runtime_error("Invalid TimingMetrics state!");
         }
@@ -752,7 +717,9 @@ void initRequestBindings(nb::module_& m)
                 nb::cast<tle::RequestPerfMetrics::TimePoint>(state[2]),
                 nb::cast<tle::RequestPerfMetrics::TimePoint>(state[3]),
                 nb::cast<tle::RequestPerfMetrics::TimePoint>(state[4]),
-                nb::cast<tle::RequestPerfMetrics::TimePoint>(state[5]), nb::cast<size_t>(state[6])};
+                nb::cast<tle::RequestPerfMetrics::TimePoint>(state[5]), nb::cast<size_t>(state[6]),
+                state.size() >= 8 ? nb::cast<std::optional<size_t>>(state[7]) : std::nullopt,
+                state.size() >= 9 ? nb::cast<std::optional<double>>(state[8]) : std::nullopt};
     };
     nb::class_<tle::RequestPerfMetrics::TimingMetrics>(m, "TimingMetrics")
         .def(nb::init<>())
@@ -763,6 +730,9 @@ void initRequestBindings(nb::module_& m)
         .def_rw("kv_cache_transfer_start", &tle::RequestPerfMetrics::TimingMetrics::kvCacheTransferStart)
         .def_rw("kv_cache_transfer_end", &tle::RequestPerfMetrics::TimingMetrics::kvCacheTransferEnd)
         .def_rw("kv_cache_size", &tle::RequestPerfMetrics::TimingMetrics::kvCacheSize)
+        .def_rw("kv_cache_transfer_local_size", &tle::RequestPerfMetrics::TimingMetrics::kvCacheTransferLocalSize)
+        .def_rw(
+            "kv_cache_transfer_local_duration", &tle::RequestPerfMetrics::TimingMetrics::kvCacheTransferLocalDuration)
         .def("__getstate__", timingMetricsGetstate)
         .def("__setstate__", timingMetricsSetstate);
 
@@ -844,58 +814,43 @@ void initRequestBindings(nb::module_& m)
         .def("__getstate__", requestPerfMetricsGetstate)
         .def("__setstate__", requestPerfMetricsSetstate);
 
-    nb::class_<tle::AdditionalOutput>(m, "AdditionalOutput")
-        .def(nb::init<std::string, tle::Tensor>(), nb::arg("name"), nb::arg("output"))
-        .def_rw("name", &tle::AdditionalOutput::name)
-        .def_rw("output", &tle::AdditionalOutput::output);
-
     auto resultSetstate = [](tle::Result& self, nb::tuple const& state)
     {
-        if (state.size() != 13)
+        if (state.size() != 9)
         {
-            throw std::runtime_error("Invalid Request state!");
+            throw std::runtime_error("Invalid Result state!");
         }
         tle::Result result;
         result.isFinal = nb::cast<bool>(state[0]);
         result.outputTokenIds = nb::cast<std::vector<VecTokens>>(state[1]);
-        result.cumLogProbs = nb::cast<std::optional<std::vector<float>>>(state[2]);
-        result.logProbs = nb::cast<std::optional<std::vector<std::vector<float>>>>(state[3]);
-        result.contextLogits = nb::cast<std::optional<Tensor>>(state[4]);
-        result.generationLogits = nb::cast<std::optional<Tensor>>(state[5]);
-        result.encoderOutput = nb::cast<std::optional<Tensor>>(state[6]);
-        result.finishReasons = nb::cast<std::vector<tle::FinishReason>>(state[7]);
-        result.sequenceIndex = nb::cast<SizeType32>(state[8]);
-        result.isSequenceFinal = nb::cast<bool>(state[9]);
-        result.decodingIter = nb::cast<SizeType32>(state[10]);
-        result.contextPhaseParams = nb::cast<std::optional<tle::ContextPhaseParams>>(state[11]);
-        result.requestPerfMetrics = nb::cast<std::optional<tle::RequestPerfMetrics>>(state[12]);
+        result.finishReasons = nb::cast<std::vector<tle::FinishReason>>(state[2]);
+        result.sequenceIndex = nb::cast<SizeType32>(state[3]);
+        result.isSequenceFinal = nb::cast<bool>(state[4]);
+        result.decodingIter = nb::cast<SizeType32>(state[5]);
+        result.avgDecodedTokensPerIter = nb::cast<float>(state[6]);
+        result.contextPhaseParams = nb::cast<std::optional<tle::ContextPhaseParams>>(state[7]);
+        result.requestPerfMetrics = nb::cast<std::optional<tle::RequestPerfMetrics>>(state[8]);
         new (&self) tle::Result(result);
     };
 
     auto resultGetstate = [](tle::Result const& self)
     {
-        return nb::make_tuple(self.isFinal, self.outputTokenIds, self.cumLogProbs, self.logProbs, self.contextLogits,
-            self.generationLogits, self.encoderOutput, self.finishReasons, self.sequenceIndex, self.isSequenceFinal,
-            self.decodingIter, self.contextPhaseParams, self.requestPerfMetrics);
+        return nb::make_tuple(self.isFinal, self.outputTokenIds, self.finishReasons, self.sequenceIndex,
+            self.isSequenceFinal, self.decodingIter, self.avgDecodedTokensPerIter, self.contextPhaseParams,
+            self.requestPerfMetrics);
     };
 
     nb::class_<tle::Result>(m, "Result")
         .def(nb::init<>())
         .def_rw("is_final", &tle::Result::isFinal)
         .def_rw("output_token_ids", &tle::Result::outputTokenIds)
-        .def_rw("cum_log_probs", &tle::Result::cumLogProbs)
-        .def_rw("log_probs", &tle::Result::logProbs)
-        .def_rw("context_logits", &tle::Result::contextLogits)
-        .def_rw("generation_logits", &tle::Result::generationLogits)
-        .def_rw("spec_dec_fast_logits_info", &tle::Result::specDecFastLogitsInfo)
-        .def_rw("encoder_output", &tle::Result::encoderOutput)
         .def_rw("finish_reasons", &tle::Result::finishReasons)
         .def_rw("sequence_index", &tle::Result::sequenceIndex)
         .def_rw("is_sequence_final", &tle::Result::isSequenceFinal)
         .def_rw("decoding_iter", &tle::Result::decodingIter)
-        .def_rw("context_phase_params", &tle::Result::contextPhaseParams)
-        .def_rw("request_perf_metrics", &tle::Result::requestPerfMetrics)
-        .def_rw("additional_outputs", &tle::Result::additionalOutputs)
+        .def_rw("avg_decoded_tokens_per_iter", &tle::Result::avgDecodedTokensPerIter)
+        .def_rw("context_phase_params", &tle::Result::contextPhaseParams, nb::arg("context_phase_params").none())
+        .def_rw("request_perf_metrics", &tle::Result::requestPerfMetrics, nb::arg("request_perf_metrics").none())
         .def("__getstate__", resultGetstate)
         .def("__setstate__", resultSetstate);
 
@@ -916,8 +871,8 @@ void initRequestBindings(nb::module_& m)
         {
             throw std::runtime_error("Invalid Request state!");
         }
-        new (&response) tle::Response(
-            nb::cast<SizeType32>(state[0]), nb::cast<tle::Result>(state[1]), nb::cast<SizeType32>(state[2]));
+        new (&response)
+            tle::Response(nb::cast<IdType>(state[0]), nb::cast<tle::Result>(state[1]), nb::cast<IdType>(state[2]));
     };
 
     nb::class_<tle::Response>(m, "Response")
@@ -930,24 +885,6 @@ void initRequestBindings(nb::module_& m)
         .def("has_error", &tle::Response::hasError)
         .def_prop_ro("error_msg", &tle::Response::getErrorMsg)
         .def_prop_ro("result", &tle::Response::getResult)
-        .def("clear_context_logits",
-            [](tle::Response& self)
-            {
-                if (!self.hasError())
-                {
-                    auto& result = const_cast<tle::Result&>(self.getResult());
-                    result.contextLogits.reset();
-                }
-            })
-        .def("clear_generation_logits",
-            [](tle::Response& self)
-            {
-                if (!self.hasError())
-                {
-                    auto& result = const_cast<tle::Result&>(self.getResult());
-                    result.generationLogits.reset();
-                }
-            })
         .def("__getstate__", responseGetstate)
         .def("__setstate__", responseSetstate);
 }
